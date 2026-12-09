@@ -1,0 +1,17 @@
+{
+	"parent": "object_womask.json",
+	"prepare": {
+		"mask_bounds": true,
+		"conf_percentile": 0.0,
+		"bounds": "cloud",
+		"margin": 0.8
+	},
+	"train": {
+		"mesh_res": 2048
+	},
+	"cull": {
+		"mask_dilate": 4,
+		"mask_min_frac": 0.5,
+		"largest_component": true
+	}
+}

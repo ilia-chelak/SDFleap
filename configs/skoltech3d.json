@@ -1,0 +1,7 @@
+{
+	"parent": "object_womask.json",
+	"prepare": {
+		"conf_percentile": 0.0,
+		"bounds": "benchmark"
+	}
+}

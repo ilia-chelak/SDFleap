@@ -1,0 +1,36 @@
+{
+	"parent": "object_womask.json",
+	"prepare": {
+		"scale": "large"
+	},
+	"encoding": {
+		"log2_hashmap_size": 22
+	},
+	"neus": {
+		"main_steps": 200000,
+		"anneal_steps": 8000,
+		"c2f_steps": 80000,
+		"rgb_blur_steps": 80000,
+		"inv_s_floor_start": 800.0,
+		"inv_s_floor_end": 4000.0,
+		"inv_s_floor_ramp_start": 90000,
+		"inv_s_floor_ramp_steps": 60000,
+		"depth_supervision_lambda": 1.0,
+		"depth_supervision_end": 200000
+	},
+	"optimizer": {
+		"nested": {
+			"decay_start": 160000,
+			"decay_interval": 20000
+		}
+	},
+	"background": {
+		"n_samples": 32,
+		"optimizer": {
+			"nested": {
+				"decay_start": 160000,
+				"decay_interval": 20000
+			}
+		}
+	}
+}

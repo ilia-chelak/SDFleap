@@ -1,0 +1,10 @@
+build/
+data/
+out/
+rtc/
+*.pyc
+__pycache__/
+.DS_Store
+*.egg-info/
+.vscode/
+.idea/

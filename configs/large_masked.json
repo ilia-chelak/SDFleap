@@ -1,0 +1,13 @@
+{
+	"parent": "large.json",
+	"prepare": {
+		"mask_bounds": true,
+		"bounds": "cloud",
+		"margin": 0.75
+	},
+	"cull": {
+		"mask_dilate": 4,
+		"mask_min_frac": 0.25,
+		"largest_component": true
+	}
+}

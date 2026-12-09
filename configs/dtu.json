@@ -1,0 +1,11 @@
+{
+	"parent": "skoltech3d.json",
+	"prepare": {
+		"conf_percentile": 20.0
+	},
+	"neus": {
+		"inv_s_floor_end": 1500.0,
+		"error_map_scale": 0.1,
+		"depth_supervision_end": 100000
+	}
+}

@@ -1,0 +1,11 @@
+{
+	"parent": "base.json",
+	"prepare": {
+		"alpha_mask": true,
+		"bounds": "benchmark",
+		"benchmark_radius": 1.5
+	},
+	"neus": {
+		"inv_s_floor_end": 4000.0
+	}
+}
