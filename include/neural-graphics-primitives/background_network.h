@@ -78,6 +78,16 @@ public:
 
 	void inference_mixed_precision_impl(cudaStream_t stream, const GPUMatrixDynamic<float>& input, GPUMatrixDynamic<T>& output, bool use_inference_params = true) override {
 		uint32_t batch_size = input.n();
+		constexpr uint32_t MAX_INFERENCE_CHUNK = 1u << 19;
+		if (batch_size > MAX_INFERENCE_CHUNK && input.layout() == tcnn::CM && output.layout() == tcnn::CM) {
+			for (uint32_t offset = 0; offset < batch_size; offset += MAX_INFERENCE_CHUNK) {
+				uint32_t chunk = std::min(MAX_INFERENCE_CHUNK, batch_size - offset);
+				auto in_slice = input.slice_cols(offset, chunk);
+				auto out_slice = output.slice_cols(offset, chunk);
+				inference_mixed_precision_impl(stream, in_slice, out_slice, use_inference_params);
+			}
+			return;
+		}
 
 		GPUMatrixDynamic<T> density_network_input{m_pos_encoding->padded_output_width(), batch_size, stream, m_pos_encoding->preferred_output_layout()};
 		GPUMatrixDynamic<T> rgb_network_input{m_rgb_network_input_width, batch_size, stream, m_dir_encoding->preferred_output_layout()};

@@ -46,6 +46,47 @@ inline size_t depth_type_size(EDepthDataType type) {
 	}
 }
 
+template <typename T>
+class MappedHostMemory {
+public:
+	MappedHostMemory() = default;
+
+	void resize(size_t size) {
+		if (size == m_size) {
+			return;
+		}
+		free_memory();
+		if (size == 0) {
+			return;
+		}
+		T* host_ptr = nullptr;
+		T* dev_ptr = nullptr;
+		CUDA_CHECK_THROW(cudaHostAlloc((void**)&host_ptr, size * sizeof(T), cudaHostAllocMapped));
+		m_host_ptr.reset(host_ptr, [](T* p) { if (p) cudaFreeHost(p); });
+		CUDA_CHECK_THROW(cudaHostGetDevicePointer((void**)&dev_ptr, host_ptr, 0));
+		m_dev_ptr = dev_ptr;
+		m_size = size;
+	}
+
+	void free_memory() {
+		m_host_ptr.reset();
+		m_dev_ptr = nullptr;
+		m_size = 0;
+	}
+
+	T* data() { return m_dev_ptr; }
+	const T* data() const { return m_dev_ptr; }
+	T* host_data() { return m_host_ptr.get(); }
+	const T* host_data() const { return m_host_ptr.get(); }
+	size_t size() const { return m_size; }
+	size_t get_bytes() const { return m_size * sizeof(T); }
+
+private:
+	std::shared_ptr<T> m_host_ptr;
+	T* m_dev_ptr = nullptr;
+	size_t m_size = 0;
+};
+
 struct NerfDataset {
 	bool is_same(const NerfDataset& other) {
 		return xforms == other.xforms && paths == other.paths;
@@ -53,12 +94,14 @@ struct NerfDataset {
 
 	std::vector<GPUMemory<Ray>> raymemory;
 	std::vector<GPUMemory<uint8_t>> pixelmemory;
+	std::vector<MappedHostMemory<uint8_t>> host_pixelmemory;
 	std::vector<GPUMemory<float>> depthmemory;
 
 	std::vector<TrainingImageMetadata> metadata;
 	GPUMemory<TrainingImageMetadata> metadata_gpu;
 
 	void update_metadata(int first = 0, int last = -1);
+	void free_training_data();
 
 	std::vector<TrainingXForm> xforms;
 	std::vector<std::string> paths;
@@ -87,7 +130,7 @@ struct NerfDataset {
 		return (has_light_dirs ? 3u : 0u) + (n_extra_learnable_dims > 0 ? 1u : 0u);
 	}
 
-	void set_training_image(int frame_idx, const ivec2& image_resolution, const void* pixels, const void* depth_pixels, float depth_scale, bool image_data_on_gpu, EImageDataType image_type, EDepthDataType depth_type, float sharpen_amount = 0.f, bool white_transparent = false, bool black_transparent = false, uint32_t mask_color = 0, const Ray *rays = nullptr);
+	void set_training_image(int frame_idx, const ivec2& image_resolution, const void* pixels, const void* depth_pixels, float depth_scale, bool image_data_on_gpu, EImageDataType image_type, EDepthDataType depth_type, float sharpen_amount = 0.f, bool white_transparent = false, bool black_transparent = false, uint32_t mask_color = 0, const Ray *rays = nullptr, bool store_on_host = false);
 
 	vec3 nerf_direction_to_ngp(const vec3& nerf_dir) {
 		vec3 result = nerf_dir;
@@ -169,7 +212,7 @@ struct NerfDataset {
 	}
 };
 
-NerfDataset load_nerf(const std::vector<fs::path>& jsonpaths, float sharpen_amount = 0.f);
+NerfDataset load_nerf(const std::vector<fs::path>& jsonpaths, float sharpen_amount = 0.f, size_t max_gpu_image_bytes = 0);
 NerfDataset create_empty_nerf_dataset(size_t n_images, int aabb_scale = 1, bool is_hdr = false);
 
 }

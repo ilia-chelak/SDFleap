@@ -12,6 +12,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 import torch
 from plyfile import PlyData
@@ -22,6 +24,7 @@ from skimage.measure import marching_cubes
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dense_init"))
+from config import VRAM_MODES, resolve_vram_mode
 from da3 import MAX_DEPTH_STEP, back_project, read_map
 from nerf_frame import UNCYCLE, load_colmap_sparse
 
@@ -77,43 +80,66 @@ def load_views(scene, device):
 	return views
 
 
-def depth_points(view):
+def depth_points(view, device=None):
 	"""Norm-frame points and normals of the filtered depth."""
-	depth = view["filt"]
-	K = torch.tensor(view["K"], dtype=torch.float32, device=depth.device)
+	dev = device or view["filt"].device
+	depth = view["filt"].to(dev, non_blocking=True)
+	K = torch.tensor(view["K"], dtype=torch.float32, device=dev)
 	pts, normals, valid = (x[0] for x in back_project(depth[None], K[None], MAX_DEPTH_STEP))
-	R = torch.tensor(view["R"], dtype=torch.float32, device=depth.device)
-	T = torch.tensor(view["T"], dtype=torch.float32, device=depth.device)
+	R = torch.tensor(view["R"], dtype=torch.float32, device=dev)
+	T = torch.tensor(view["T"], dtype=torch.float32, device=dev)
 	return (pts[valid] - T) @ R, normals[valid] @ R
 
 
-def merged_points(views, depth):
+def merged_points(views, depth, device=None, chunk_views=16):
 	"""All views' depth points merged per finest octree cell (mean position, summed unit normals: PoissonRecon's own per-node
 	accumulation, done here so it reads one sample per cell; its --confidence turns the normal length back into the weight)."""
+	dev = device or views[0]["filt"].device
 	m = 2 ** depth
+	acc_keys, acc_sums = None, None
 	keys, sums = [], []
-	for view in views:
-		pts, normals = depth_points(view)
+
+	def flush():
+		nonlocal acc_keys, acc_sums, keys, sums
+		if not keys:
+			return
+		if acc_keys is not None:
+			keys.insert(0, acc_keys)
+			sums.insert(0, acc_sums)
+		all_keys = torch.cat(keys)
+		all_sums = torch.cat(sums)
+		keys, sums = [], []
+		unique, inverse = torch.unique(all_keys, return_inverse=True)
+		acc = torch.zeros(len(unique), 7, device=dev, dtype=torch.float32).index_add_(0, inverse, all_sums)
+		acc_keys, acc_sums = unique, acc
+
+	for idx, view in enumerate(views):
+		pts, normals = depth_points(view, device=dev)
 		keep = ((pts - SHIFT).abs() < HALF).all(1)
 		pts, normals = pts[keep], normals[keep]
-		ijk = (to_unit(pts) * m).long().clamp(0, m - 1)
-		keys.append((ijk[:, 0] * m + ijk[:, 1]) * m + ijk[:, 2])
-		sums.append(torch.cat([pts, normals, torch.ones_like(pts[:, :1])], 1))
-	keys, sums = torch.cat(keys), torch.cat(sums)
-	unique, inverse = torch.unique(keys, return_inverse=True)
-	acc = torch.zeros(len(unique), 7, device=sums.device).index_add_(0, inverse, sums)
-	acc[:, :3] /= acc[:, 6:]
-	return acc[:, :6]
+		if len(pts) > 0:
+			ijk = (to_unit(pts) * m).long().clamp(0, m - 1)
+			keys.append((ijk[:, 0] * m + ijk[:, 1]) * m + ijk[:, 2])
+			sums.append(torch.cat([pts, normals, torch.ones_like(pts[:, :1])], 1))
+		if (idx + 1) % chunk_views == 0:
+			flush()
+	flush()
+	if acc_sums is None:
+		return torch.zeros((0, 6), device=dev, dtype=torch.float32)
+	acc_sums[:, :3] /= acc_sums[:, 6:]
+	return acc_sums[:, :6]
 
 
-def free_mask(views, min_sure_votes):
+def free_mask(views, min_sure_votes, device=None):
 	"""The seen-free mask, (RES, RES, RES) over the [-1, 1]^3 cube."""
-	dev = views[0]["filt"].device
+	dev = device or views[0]["filt"].device
 	o = (torch.arange(RES, device=dev) + 0.5) * (2 / RES) - 1
 	centres = torch.stack(torch.meshgrid(o, o, o, indexing="ij"), -1).reshape(-1, 3)
 	free, behind, sky, sure = (torch.zeros(RES ** 3, dtype=torch.int16, device=dev) for _ in range(4))
 	for view in views:
-		filt, raw, K = view["filt"], view["raw"], view["K"]
+		filt = view["filt"].to(dev, non_blocking=True)
+		raw = view["raw"].to(dev, non_blocking=True)
+		K = view["K"]
 		h, w = filt.shape
 		depth = torch.where(filt > 0, filt, (1 - RAW_DELTA) * raw)
 		R = torch.tensor(view["R"], dtype=torch.float32, device=dev)
@@ -132,7 +158,11 @@ def free_mask(views, min_sure_votes):
 		behind[sel] += ((df > 0) & (d > df + MARGIN)).short()
 	seen_free = (free >= FREE_FRAC * (free + behind).float()) | (sky >= SKY_VOTES)
 	seen_free &= (free > 0) & (sure >= min_sure_votes)
-	return seen_free.reshape(RES, RES, RES)
+	out = seen_free.reshape(RES, RES, RES).cpu()
+	del centres, free, behind, sky, sure, seen_free
+	if dev.type == "cuda":
+		torch.cuda.empty_cache()
+	return out
 
 
 def camera_caps(views, points, radius, step):
@@ -160,9 +190,9 @@ def camera_caps(views, points, radius, step):
 def envelope(free, n):
 	"""Closed mesh around the seen-free region, normals into it, norm frame. Space outside the cube counts as not free, so the solver
 	sees no outside constraint there and the surface can reach the cube faces."""
-	g = torch.zeros((n + 2,) * 3, dtype=torch.float32, device=free.device)
-	g[1:-1, 1:-1, 1:-1] = free.float()
-	verts, faces, _, _ = marching_cubes(g.cpu().numpy(), 0.5)  # high = free: the default winding faces into the free side
+	g = np.zeros((n + 2,) * 3, dtype=np.float32)
+	g[1:-1, 1:-1, 1:-1] = free.cpu().numpy()
+	verts, faces, _, _ = marching_cubes(g, 0.5)  # high = free: the default winding faces into the free side
 	return (verts - 0.5) * (2 / n) - 1, faces
 
 
@@ -237,23 +267,34 @@ def main():
 	parser = argparse.ArgumentParser(description="Poisson init mesh from a scene's DA3 depth maps, kept out of seen-free space, in the nerf frame of its transforms.json.")
 	parser.add_argument("--scene", required=True, help="Scene directory with transforms.json and da3_colmap_workspace/; writes <scene>/poisson.ply.")
 	parser.add_argument("--scale", required=True, choices=SCALES, help="Preset: object (DTU) or large (Tanks and Temples, Mip-NeRF 360).")
+	parser.add_argument("--vram-mode", choices=VRAM_MODES, default="auto",
+	                    help="VRAM budget mode: 'auto' (low on <=16 GB GPUs, full on >16 GB), 'low' (12 GB), or 'full'.")
 	args = parser.parse_args()
+	vram_mode = resolve_vram_mode(args.vram_mode)
 	scale = SCALES[args.scale]
 	out = os.path.join(args.scene, "poisson.ply")
 	tmp = out + ".tmp"
 	os.makedirs(tmp, exist_ok=True)
 	start = time.time()
 
-	views = load_views(args.scene, torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+	compute_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+	# Keep per-view depth maps on CPU and stream each view onto GPU so VRAM stays O(1) in view count.
+	views = load_views(args.scene, torch.device("cpu"))
 	if torch.cuda.is_available():
 		torch.cuda.synchronize()
 	tic = time.perf_counter()  # loaded maps to final mesh: not the map reading or the mesh write
-	pts = merged_points(views, scale["depth"]).cpu().numpy().astype(np.float64)
+	chunk_views = 8 if vram_mode == "low" else 16
+	pts_gpu = merged_points(views, scale["depth"], device=compute_dev, chunk_views=chunk_views)
+	pts = pts_gpu.cpu().numpy().astype(np.float64)
+	del pts_gpu
+	if torch.cuda.is_available():
+		torch.cuda.empty_cache()
 	pts = camera_caps(views, pts, CAM_FREE, 2 * HALF / 2 ** scale["depth"])
 	samples = pts[:, :3].copy()
 	pts[:, :3] = to_unit(pts[:, :3])
 	pts.astype(np.float32).tofile(os.path.join(tmp, "points.bnpts"))
-	verts, faces = envelope(free_mask(views, scale["min_sure_votes"]), RES)
+	verts, faces = envelope(free_mask(views, scale["min_sure_votes"], device=compute_dev), RES)
+	del views
 	write_mesh(os.path.join(tmp, "envelope.ply"), to_unit(verts), faces)
 
 	# Unbound, PoissonRecon's many small OpenMP loops (iso-surface extraction) run several times slower.

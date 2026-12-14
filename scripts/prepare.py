@@ -12,7 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from config import load_config  # noqa: E402
+from config import VRAM_MODES, format_vram_mode, load_config, resolve_vram_mode  # noqa: E402
 
 
 def parse_args():
@@ -21,6 +21,8 @@ def parse_args():
 	p.add_argument("--config", required=True, help="Config JSON (e.g. configs/object_womask.json, configs/skoltech3d.json).")
 	p.add_argument("--out", required=True, help="Output prepared scene directory.")
 	p.add_argument("--reuse-depth", action="store_true", help="Skip DA3 inference and reuse existing depth_maps/.")
+	p.add_argument("--vram-mode", choices=VRAM_MODES, default=None,
+	               help="VRAM budget mode: 'auto' (low on <=16 GB GPUs, full on >16 GB), 'low' (12 GB), or 'full'. Overrides config.")
 	return p.parse_args()
 
 
@@ -32,6 +34,9 @@ def run(cmd):
 def main():
 	args = parse_args()
 	cfg = load_config(args.config)
+	requested_vram = args.vram_mode if args.vram_mode is not None else cfg.get("vram_mode", "auto")
+	vram_mode = resolve_vram_mode(args.vram_mode, cfg)
+	print(f"[prepare] {format_vram_mode(vram_mode, requested_vram)}", flush=True)
 	prep = cfg["prepare"]
 	scan = Path(args.scan).resolve()
 	out = Path(args.out).resolve()
@@ -45,6 +50,7 @@ def main():
 		"--output_dir", out,
 		"--conf_thresh_percentile", str(prep.get("conf_percentile", 40.0)),
 		"--chunk_size", str(prep.get("da3_chunk_size", 64)),
+		"--vram-mode", vram_mode,
 	]
 	mask_bounds = prep.get("mask_bounds", False)
 	if mask_bounds and prep.get("alpha_mask", False):
@@ -79,6 +85,7 @@ def main():
 			sys.executable, HERE / "depth_poisson.py",
 			"--scene", out,
 			"--scale", prep.get("scale", "object"),
+			"--vram-mode", vram_mode,
 		])
 
 

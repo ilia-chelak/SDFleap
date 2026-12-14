@@ -6,20 +6,29 @@
 # Optionally builds a multi-view consistent point cloud (depth_points.ply) used for cloud bounds.
 
 import argparse
+import functools
+import gc
 import math
 import os
 import sys
 import time
 
+# Reduce PyTorch CUDA allocator fragmentation before torch is lazily imported.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import VRAM_MODES, format_vram_mode, resolve_vram_mode
 from nerf_frame import load_colmap_sparse, sparse_dir, write_ply
 
 MAX_DEPTH_STEP = 0.02
 STRIDE, NEIGHBORS, MIN_VIEWS, DEPTH_TOL, NORMAL_DEG = 4, 20, 3, 0.01, 10.0
 SKY_CONF = 1.01
+LOW_VRAM_DA3_CHUNK_SIZE = 32
+LOW_VRAM_HEAD_CHUNK_SIZE = 2
+LOW_VRAM_CONSISTENCY_GPU_LIMIT_BYTES = int(1.5 * 1024 ** 3)
 
 
 def parse_args():
@@ -32,6 +41,8 @@ def parse_args():
 	                     help="Views per DA3 inference call; splits into ceil(views/chunk_size) even chunks.")
 	parser.add_argument("--conf_thresh_percentile", type=float, default=40.0,
 	                     help="Per-chunk adaptive confidence percentile below which depth is discarded.")
+	parser.add_argument("--vram-mode", choices=VRAM_MODES, default="auto",
+	                     help="VRAM budget mode: 'auto' (low on <=16 GB GPUs, full on >16 GB), 'low' (12 GB), or 'full'.")
 	mask = parser.add_mutually_exclusive_group()
 	mask.add_argument("--alpha_mask", action="store_true",
 	                  help="Drop depth where image alpha < 0.5 and set raw depth to inf (sky) for RGBA images.")
@@ -145,40 +156,52 @@ def covisible_views(sparse, names, colmap_views, n_neighbors):
 	return np.argsort(dists, axis=1, kind="stable")[:, :k]
 
 
-def consistent_points(args, names, colmap_views, depths):
+def consistent_points(args, names, colmap_views, depths, vram_mode="full"):
 	"""Multi-view consistent oriented depth points in the raw COLMAP frame."""
 	import torch
 	device = "cuda" if torch.cuda.is_available() else "cpu"
 	n = len(names)
-	D = torch.tensor(np.stack([depth for depth, _ in depths]), dtype=torch.float32, device=device)
-	H, W = D.shape[1:]
+	D_np = np.stack([depth for depth, _ in depths]).astype(np.float32, copy=False)
+	H, W = D_np.shape[1:]
+	# D (float32, 4 B) + N (float16x3, 6 B) = 10 B per depth pixel.
+	stage_cpu = (device == "cuda" and vram_mode == "low" and n * H * W * 10 > LOW_VRAM_CONSISTENCY_GPU_LIMIT_BYTES)
+	storage_device = "cpu" if stage_cpu else device
+
+	D = torch.from_numpy(D_np) if stage_cpu else torch.tensor(D_np, dtype=torch.float32, device=device)
 	K = torch.tensor(np.stack([K for _, K in depths]), dtype=torch.float32, device=device)
 	R = torch.tensor(np.stack([colmap_views[name]["R"] for name in names]), dtype=torch.float32, device=device)
 	t = torch.tensor(np.stack([colmap_views[name]["t"] for name in names]), dtype=torch.float32, device=device)
 
-	N = torch.empty(n, H, W, 3, dtype=torch.float16, device=device)
-	for a in range(0, n, 64):
-		_, normals, valid = back_project(D[a:a + 64], K[a:a + 64], MAX_DEPTH_STEP)
-		N[a:a + 64] = ((normals * valid[..., None]) @ R[a:a + 64, None]).half()
+	N = torch.empty(n, H, W, 3, dtype=torch.float16, device=storage_device)
+	for a in range(0, n, 16):
+		D_chunk = D[a:a + 16].to(device, non_blocking=True) if stage_cpu else D[a:a + 16]
+		_, normals, valid = back_project(D_chunk, K[a:a + 16], MAX_DEPTH_STEP)
+		N_chunk = ((normals * valid[..., None]) @ R[a:a + 16, None]).half()
+		N[a:a + 16] = N_chunk.cpu() if stage_cpu else N_chunk
+		del D_chunk, normals, valid, N_chunk
 
 	neighbors = torch.from_numpy(covisible_views(sparse_dir(args.colmap_sparse_dir), names, colmap_views, NEIGHBORS)).to(device)
 	cos_min = math.cos(math.radians(NORMAL_DEG))
 
-	rows, cols = torch.meshgrid(torch.arange(0, H, STRIDE, device=device), torch.arange(0, W, STRIDE, device=device), indexing="ij")
+	rows, cols = torch.meshgrid(torch.arange(0, H, STRIDE, device=storage_device), torch.arange(0, W, STRIDE, device=storage_device), indexing="ij")
 	z = D[:, rows, cols].flatten(1)
 	view, sample = torch.nonzero(z > 0, as_tuple=True)
 	j, i, z = rows.flatten()[sample], cols.flatten()[sample], z[view, sample]
-	Kv = K[view]
+	normals = N[view, j, i].to(device).float()
+	view = view.to(device=device, dtype=torch.int32)
+	j, i, z = j.to(device), i.to(device), z.to(device)
+	view_l = view.long()
+	Kv = K[view_l]
 	cam = torch.stack([z * (i + 0.5 - Kv[:, 0, 2]) / Kv[:, 0, 0], z * (j + 0.5 - Kv[:, 1, 2]) / Kv[:, 1, 1], z], dim=-1)
-	points = ((cam - t[view])[:, None] @ R[view])[:, 0]
-	normals = N[view, j, i].float()
-	del cam, Kv, z, i, j
+	points = ((cam - t[view_l])[:, None] @ R[view_l])[:, 0]
+	del cam, Kv, z, i, j, view_l
 
 	votes = torch.ones(len(points), dtype=torch.int32, device=device)
+	vote_chunk = (1 << 19) if stage_cpu else (1 << 20)
 	for k in range(neighbors.shape[1]):
-		for start in range(0, len(points), 1 << 22):
-			part = slice(start, start + (1 << 22))
-			p, n_p, b = points[part], normals[part], neighbors[view[part], k]
+		for start in range(0, len(points), vote_chunk):
+			part = slice(start, start + vote_chunk)
+			p, n_p, b = points[part], normals[part], neighbors[view[part].long(), k]
 			q = (R[b] @ p[..., None])[..., 0] + t[b]
 			d = q[:, 2]
 			Kb = K[b]
@@ -187,22 +210,52 @@ def consistent_points(args, names, colmap_views, depths):
 			inside = (d > 0) & (col >= 0) & (col < W) & (row >= 0) & (row < H)
 			col = torch.where(inside, col, 0).long()
 			row = torch.where(inside, row, 0).long()
-			ref = torch.where(inside, D[b, row, col], 0)
+			if stage_cpu:
+				b_c, row_c, col_c = b.cpu(), row.cpu(), col.cpu()
+				ref_d = D[b_c, row_c, col_c].to(device)
+				ref_n = N[b_c, row_c, col_c].to(device).float()
+			else:
+				ref_d = D[b, row, col]
+				ref_n = N[b, row, col].float()
+			ref = torch.where(inside, ref_d, 0)
 			agree = (ref > 0) & ((d - ref).abs() <= DEPTH_TOL * ref)
-			agree &= (n_p * N[b, row, col].float()).sum(-1) >= cos_min
+			agree &= (n_p * ref_n).sum(-1) >= cos_min
 			votes[part] += agree.int()
 	keep = votes >= MIN_VIEWS
-	return points[keep].cpu().numpy(), normals[keep].cpu().numpy()
+	out_pts, out_nrm = points[keep].cpu().numpy(), normals[keep].cpu().numpy()
+	del D, N, K, R, t, neighbors, view, points, normals, votes, keep
+	if torch.cuda.is_available():
+		torch.cuda.empty_cache()
+	return out_pts, out_nrm
 
 
-def predict_depth(args, names, colmap_views):
+def predict_depth(args, names, colmap_views, vram_mode="full"):
 	import torch
 	from depth_anything_3.api import DepthAnything3
 
+	device = "cuda" if torch.cuda.is_available() else "cpu"
 	model = DepthAnything3.from_pretrained(args.checkpoint)
-	model = model.to("cuda" if torch.cuda.is_available() else "cpu")
 
-	n_chunks = max(1, math.ceil(len(names) / args.chunk_size))
+	# Drop unused 3DGS branch weights (infer_gs=False) and pre-cast backbone Linear/Conv2d weights
+	# to the autocast dtype DA3 already uses inside forward() — bit-for-bit identical, faster, -2.3 GiB.
+	if hasattr(model, "model"):
+		if hasattr(model.model, "gs_head"):
+			model.model.gs_head = None
+		if hasattr(model.model, "gs_adapter"):
+			model.model.gs_adapter = None
+		if device == "cuda" and hasattr(model.model, "backbone"):
+			autocast_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+			for mod in model.model.backbone.modules():
+				if isinstance(mod, (torch.nn.Linear, torch.nn.Conv2d)):
+					mod.to(dtype=autocast_dtype)
+		if vram_mode == "low" and hasattr(model.model, "head"):
+			orig_head_fwd = model.model.head.forward
+			model.model.head.forward = functools.partial(orig_head_fwd, chunk_size=LOW_VRAM_HEAD_CHUNK_SIZE)
+
+	model = model.to(device)
+
+	chunk_size = min(args.chunk_size, LOW_VRAM_DA3_CHUNK_SIZE) if vram_mode == "low" else args.chunk_size
+	n_chunks = max(1, math.ceil(len(names) / chunk_size))
 	base, extra = divmod(len(names), n_chunks)
 
 	depths, raws = [], []
@@ -240,18 +293,23 @@ def predict_depth(args, names, colmap_views):
 			depth[prediction.conf[j] < conf_thresh] = 0.0
 			depths.append((depth, prediction.intrinsics[j]))
 			raws.append(raw)
+		del prediction, rgb_images
 		if torch.cuda.is_available():
 			torch.cuda.synchronize()
 		seconds += time.perf_counter() - tic
 		start += size
 	print(f"[prep-time] da3_inference_s={seconds:.2f}", flush=True)
 	del model
-	torch.cuda.empty_cache()
+	gc.collect()
+	if torch.cuda.is_available():
+		torch.cuda.empty_cache()
 	return depths, raws
 
 
 if __name__ == "__main__":
 	args = parse_args()
+	vram_mode = resolve_vram_mode(args.vram_mode)
+	print(f"[da3] {format_vram_mode(vram_mode, args.vram_mode)}", flush=True)
 
 	workspace = os.path.join(args.output_dir, "da3_colmap_workspace")
 	stereo_dir = os.path.join(workspace, "stereo")
@@ -277,7 +335,7 @@ if __name__ == "__main__":
 			K[1] *= depth.shape[0] / colmap_views[name]["h"]
 			depths.append((depth, K))
 	else:
-		depths, raws = predict_depth(args, names, colmap_views)
+		depths, raws = predict_depth(args, names, colmap_views, vram_mode=vram_mode)
 		if args.alpha_mask:
 			raws = [alpha_cut(colmap_views[name], raw, K, np.inf) for name, raw, (_, K) in zip(names, raws, depths)]
 		os.makedirs(os.path.join(stereo_dir, "raw_depth_maps"), exist_ok=True)
@@ -297,7 +355,7 @@ if __name__ == "__main__":
 				if not depth.any():
 					print(f"WARNING: {name} has no depth inside its alpha mask (empty mask?)", flush=True)
 		tic = time.perf_counter()
-		points, normals = consistent_points(args, names, colmap_views, cloud_depths)
+		points, normals = consistent_points(args, names, colmap_views, cloud_depths, vram_mode=vram_mode)
 		print(f"[prep-time] consistency_s={time.perf_counter() - tic:.2f}", flush=True)
 		write_ply(cloud_path, points, normals)
 		print(f"{len(points)} consistent depth points -> {cloud_path}", flush=True)

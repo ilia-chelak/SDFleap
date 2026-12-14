@@ -4,38 +4,45 @@ import numpy as np
 import pyngp as ngp
 import trimesh
 
-BLOCK = 512  # samples per axis per block; marching_cubes rounds up to a multiple of 16
+BLOCK = 512  # samples per axis per block in full-VRAM mode; marching_cubes rounds up to a multiple of 16
+LOW_VRAM_BLOCK = 272  # 8 tiles/axis at 2048 (vs 9 at 256), ~6.7x smaller workspace (~322 MiB vs ~2.15 GiB)
 
 
-def save_marching_cubes_mesh(tb, path, res):
+def block_size_for_mode(vram_mode="full"):
+	return LOW_VRAM_BLOCK if vram_mode == "low" else BLOCK
+
+
+def save_marching_cubes_mesh(tb, path, res, block=None):
 	"""Writes the SDF's zero level set on a res^3 grid over the render aabb to path, in ngp world space."""
-	if res <= BLOCK:
+	block = BLOCK if block is None else block
+	if res <= block:
 		tb.compute_and_save_marching_cubes_mesh(str(path), [res] * 3, thresh=0.0)
 		return
-	marching_cubes_mesh(tb, res).export(str(path))
+	marching_cubes_mesh(tb, res, block=block).export(str(path))
 
 
-def marching_cubes_mesh(tb, res):
+def marching_cubes_mesh(tb, res, block=None):
 	"""Trimesh of the SDF's zero level set on a res^3 grid over the render aabb, in ngp world space."""
-	if res <= BLOCK:
-		mesh = tb.compute_marching_cubes_mesh(resolution=[res] * 3, thresh=0.0)
+	block = BLOCK if block is None else block
+	if res <= block:
+		mesh = tb.compute_marching_cubes_mesh(resolution=[res] * 3, thresh=0.0, geometry_only=True)
 		vertices = np.asarray(mesh["V"], np.float32)
 		faces = np.asarray(mesh["F"], np.int64)
 	else:
-		vertices, faces = tiled_marching_cubes(tb, res)
+		vertices, faces = tiled_marching_cubes(tb, res, block=block)
 	# As save_mesh (marching_cubes.cu): network space (y, z, x) -> ngp world, and the face winding reversed.
 	d = tb.nerf.training.dataset
 	vertices = (vertices[:, [2, 0, 1]] - np.array(d.offset)) / d.scale
 	return trimesh.Trimesh(vertices, faces[:, ::-1], process=False)
 
 
-def tiled_marching_cubes(tb, res):
+def tiled_marching_cubes(tb, res, block=BLOCK):
 	"""(vertices in network space, faces) of the res^3 grid spanning the render aabb (in render_aabb_to_local's frame)."""
 	lo, hi = np.array(tb.render_aabb.min, np.float64), np.array(tb.render_aabb.max, np.float64)
 	to_local = np.array(tb.render_aabb_to_local, np.float64)
 	cell = (hi - lo) / (res - 1)
-	cubes, step = res - 1, BLOCK - 1
-	# Block b owns cubes [b * step, (b + 1) * step); the last block starts early so it stays BLOCK samples wide.
+	cubes, step = res - 1, block - 1
+	# Block b owns cubes [b * step, (b + 1) * step); the last block starts early so it stays block samples wide.
 	tiles = [(min(s, cubes - step), s, min(s + step, cubes)) for s in range(0, cubes, step)]
 
 	keys, positions, face_keys = [], [], []
@@ -46,7 +53,7 @@ def tiled_marching_cubes(tb, res):
 					start = np.array([sx, sy, sz])
 					# An explicit aabb argument would drop render_aabb_to_local, so each block is set as the render aabb.
 					tb.render_aabb = ngp.BoundingBox(lo + start * cell, lo + (start + step) * cell)
-					mesh = tb.compute_marching_cubes_mesh(resolution=[BLOCK] * 3, thresh=0.0)
+					mesh = tb.compute_marching_cubes_mesh(resolution=[block] * 3, thresh=0.0, geometry_only=True)
 					v, f = np.asarray(mesh["V"], np.float64), np.asarray(mesh["F"], np.int64)
 					if len(f) == 0:
 						continue

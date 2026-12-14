@@ -1,4 +1,5 @@
 {
+	"vram_mode": "auto",
 	"prepare": {
 		"scale": "object",
 		"alpha_mask": false,

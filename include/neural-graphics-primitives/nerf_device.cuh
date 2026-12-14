@@ -58,6 +58,7 @@ struct TrainingImageMetadata {
 
 	Lens lens = {};
 	ivec2 resolution = ivec2(0);
+	ivec2 depth_resolution = ivec2(0);
 	vec2 principal_point = vec2(0.5f);
 	vec2 focal_length = vec2(1000.f);
 	vec4 rolling_shutter = vec4(0.0f);

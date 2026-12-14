@@ -446,6 +446,17 @@ public:
 
 	void inference_mixed_precision_impl(cudaStream_t stream, const GPUMatrixDynamic<float>& input, GPUMatrixDynamic<T>& output, bool use_inference_params = true) override {
 		uint32_t batch_size = input.n();
+		// Chunk large inference batches so the 5x FD-tap workspace never bloats the persistent arena.
+		constexpr uint32_t MAX_INFERENCE_CHUNK = 1u << 18;
+		if (batch_size > MAX_INFERENCE_CHUNK && input.layout() == tcnn::CM && output.layout() == tcnn::CM) {
+			for (uint32_t offset = 0; offset < batch_size; offset += MAX_INFERENCE_CHUNK) {
+				uint32_t chunk = std::min(MAX_INFERENCE_CHUNK, batch_size - offset);
+				auto in_slice = input.slice_cols(offset, chunk);
+				auto out_slice = output.slice_cols(offset, chunk);
+				inference_mixed_precision_impl(stream, in_slice, out_slice, use_inference_params);
+			}
+			return;
+		}
 		uint32_t n_taps = batch_size * N_FD_TAPS;
 		const float a = fd_offset();
 

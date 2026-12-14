@@ -38,7 +38,7 @@ Most neural SDF methods start from a sphere and spend a lot of time finding the 
 
 - **OS:** Linux x86_64 (on Windows, install [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) with Ubuntu and run the commands below inside WSL2)
 - **GPU:** NVIDIA RTX 20-series or newer (compute capability 7.5+) with driver 570+ (CUDA 12.8+)
-- **VRAM:** 24 GB for default settings (32 GB+ for full-resolution Tanks & Temples `Courthouse`, or see Low-VRAM Tips below for 12-16 GB GPUs)
+- **VRAM:** 12 GB minimum (automatically uses low-VRAM mode on 12-16 GB GPUs)
 
 ```bash
 git clone https://github.com/ilia-chelak/SDFleap.git
@@ -308,8 +308,6 @@ python scripts/eval_tnt/run_eval.py \
   --out_dir out/tnt/eval
 ```
 
-`Courthouse` at full resolution needs more than 24 GB of VRAM (tested on a 32 GB RTX 5090).
-
 </details>
 
 <details>
@@ -344,13 +342,15 @@ python scripts/eval_dtu/run_eval.py \
 
 ## 💾 Low-VRAM Tips
 
-Running on a 12-16 GB GPU or a capture with many large images? Override any of these in a custom config:
+SDFleap checks your GPU memory and turns on low-VRAM mode automatically on 12-16 GB GPUs, keeping full reconstruction quality with slightly slower training. You can override this with `--vram-mode low` or `--vram-mode full`.
+
+Running on an 8 GB GPU or a capture with many large images? Override any of these in a custom config:
 
 | Setting | What it does |
 |---|---|
-| `"neus": { "depth_supervision_lambda": 0.0 }` | Skips loading `float32` depth targets onto the GPU and cuts per-view training VRAM roughly in half, while keeping the Poisson mesh start |
-| `"prepare": { "da3_chunk_size": 32 }` (or `16`) | Lowers peak VRAM during Depth Anything 3 (default `64` peaks around 19 GB on 100 views) |
-| `"prepare": { "downscale": 2 }` (or fewer views) | Cuts image VRAM directly, because training keeps all input images on the GPU (50 to 150 views are usually enough for an object) |
+| `"prepare": { "da3_chunk_size": 16 }` | Lowers peak VRAM during scene preparation even further |
+| `"prepare": { "downscale": 2 }` (or fewer views) | Cuts training image VRAM 4x (50 to 150 views are usually enough for an object) |
+| `"neus": { "depth_supervision_lambda": 0.0 }` | Skips depth supervision during training while keeping the Poisson mesh start |
 
 ## 🙏 License & Acknowledgments
 
