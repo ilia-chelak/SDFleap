@@ -38,7 +38,7 @@ Most neural SDF methods start from a sphere and spend a lot of time finding the 
 
 - **OS:** Linux x86_64 (on Windows, install [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) with Ubuntu and run the commands below inside WSL2)
 - **GPU:** NVIDIA RTX 20-series or newer (compute capability 7.5+) with driver 570+ (CUDA 12.8+)
-- **VRAM:** 12 GB minimum (automatically uses low-VRAM mode on 12-16 GB GPUs)
+- **VRAM:** 12 GB minimum
 
 ```bash
 git clone https://github.com/ilia-chelak/SDFleap.git
