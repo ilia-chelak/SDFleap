@@ -138,6 +138,7 @@ print("sdfleap check OK: numpy", np.__version__, "torch", torch.__version__, "tr
 	in_env "$SDFLEAP_ENV" python scripts/prepare.py --help >/dev/null
 	in_env "$SDFLEAP_ENV" python scripts/reconstruct.py --help >/dev/null
 	in_env "$SDFLEAP_ENV" python scripts/images_to_colmap.py --help >/dev/null
+	in_env "$SDFLEAP_ENV" python scripts/video_to_frames.py --help >/dev/null
 	in_env "$SDFLEAP_ENV" python scripts/segment_images.py --help >/dev/null
 fi
 
