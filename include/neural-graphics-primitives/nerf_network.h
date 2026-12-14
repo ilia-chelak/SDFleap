@@ -21,6 +21,7 @@
 #include <tiny-cuda-nn/common.h>
 
 #include <tiny-cuda-nn/encoding.h>
+#include <tiny-cuda-nn/encodings/composite.h>
 #include <tiny-cuda-nn/encodings/multi_level_interface.h>
 #include <tiny-cuda-nn/gpu_matrix.h>
 #include <tiny-cuda-nn/gpu_memory.h>
@@ -171,8 +172,8 @@ __global__ void write_sdf_and_fd(
 
 // Spreads the incoming loss gradient over the taps: the SDF value and geometry features go to the
 // centre, dL/d(gradient) (including dL/d(normal) through the normalization) and dL/d(second
-// difference) to the taps. dL_dsdf_out must be zeroed beforehand.
-template <typename T>
+// difference) to the taps. Zeroes the non-SDF rows of taps 1..4 inline so dL_dsdf_out needs no memset.
+template <typename T, typename N_T>
 __global__ void scatter_fd_taps(
 	const uint32_t batch_size,
 	const uint32_t n_geom_dims,
@@ -183,8 +184,9 @@ __global__ void scatter_fd_taps(
 	const MatrixStrides dL_doutput_stride,
 	const T* __restrict__ dL_drgb_in,
 	const MatrixStrides dL_drgb_in_stride,
-	const float* __restrict__ dL_ddir_in,
-	const MatrixStrides dL_ddir_in_stride,
+	const N_T* __restrict__ dL_dn_src,
+	const MatrixStrides dL_dn_stride,
+	const uint32_t dL_dn_row_offset,
 	T* __restrict__ dL_dsdf_out,
 	const MatrixStrides dL_dsdf_out_stride
 ) {
@@ -206,10 +208,10 @@ __global__ void scatter_fd_taps(
 		dL_dgrad[j] = (float)dL_dout[(4 + j) * dL_doutput_stride.row];
 	}
 
-	if (dL_ddir_in) {
+	if (dL_dn_src) {
 		vec3 dL_dn;
 		for (uint32_t j = 0; j < 3; ++j) {
-			dL_dn[j] = dL_ddir_in[i * dL_ddir_in_stride.col + (3 + j) * dL_ddir_in_stride.row];
+			dL_dn[j] = (float)dL_dn_src[i * dL_dn_stride.col + (dL_dn_row_offset + j) * dL_dn_stride.row];
 		}
 
 		// Jacobian of g -> g/max(|g|, MIN_GRAD_LEN); the floor is a constant in the clamped branch.
@@ -353,20 +355,34 @@ void backward_latents(
 }
 
 template <typename T>
-__global__ void extract_rgb(
-	const uint32_t n_elements,
+__global__ void extract_rgb_and_zero_pad(
+	const uint32_t batch_size,
 	const uint32_t rgb_stride,
 	const uint32_t output_stride,
 	const T* __restrict__ rgbd,
 	T* __restrict__ rgb
 ) {
 	const uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
-	if (i >= n_elements) return;
+	if (i >= batch_size) return;
 
-	const uint32_t elem_idx = i / 3;
-	const uint32_t dim_idx = i - elem_idx * 3;
-
-	rgb[elem_idx*rgb_stride + dim_idx] = rgbd[elem_idx*output_stride + dim_idx];
+	const T* src = rgbd + (size_t)i * output_stride;
+	T* dst = rgb + (size_t)i * rgb_stride;
+	if (sizeof(T) == 2 && rgb_stride == 16 && (((uintptr_t)dst & 15u) == 0u)) {
+		uint4 v0 = {0u, 0u, 0u, 0u};
+		T* p = (T*)&v0;
+		p[0] = src[0];
+		p[1] = src[1];
+		p[2] = src[2];
+		((uint4*)dst)[0] = v0;
+		((uint4*)dst)[1] = uint4{0u, 0u, 0u, 0u};
+		return;
+	}
+	dst[0] = src[0];
+	dst[1] = src[1];
+	dst[2] = src[2];
+	for (uint32_t d = 3; d < rgb_stride; ++d) {
+		dst[d] = (T)0.0f;
+	}
 }
 
 template <typename T>
@@ -407,9 +423,46 @@ public:
 		m_rgb_network.reset(create_network<T>(local_rgb_network_config));
 
 		m_density_model = std::make_shared<NetworkWithInputEncoding<T>>(m_pos_encoding, m_density_network);
+
+		// When dir_encoding passes rows 3.. (normal, pos, extra/latents) straight through a unit
+		// Identity encoding, backward with dL_dinput == nullptr can read dL/dnormal (and dL/dlatent)
+		// directly from dL_drgb_network_input without running SH backward over unused view dirs.
+		if (auto* comp = dynamic_cast<CompositeEncoding<T>*>(m_dir_encoding.get())) {
+			if (comp->n_nested() == 2 &&
+				dir_encoding.value("reduction", "Concatenation") == "Concatenation" &&
+				dir_encoding.contains("nested") && dir_encoding["nested"].is_array() && dir_encoding["nested"].size() == 2 &&
+				!dir_encoding["nested"][0].contains("dims_to_encode_begin") &&
+				!dir_encoding["nested"][1].contains("dims_to_encode_begin") &&
+				comp->nested(0)->input_width() == 3 &&
+				comp->nested(0)->n_params() == 0 &&
+				comp->nested(1)->n_params() == 0
+			) {
+				const json id_hp = comp->nested(1)->hyperparams();
+				if (id_hp.value("otype", "") == "Identity" &&
+					id_hp.value("scale", 1.0f) == 1.0f &&
+					id_hp.value("offset", 0.0f) == 0.0f
+				) {
+					m_can_bypass_dir_bwd = true;
+					m_dir_normal_row_in_rgb_in = m_density_network->padded_output_width() + comp->nested(0)->output_width();
+					m_dir_latent_row_in_rgb_in = m_dir_normal_row_in_rgb_in + (DIR_ENCODING_EXTRA_ROW - 3);
+				}
+			}
+		}
 	}
 
 	virtual ~NerfNetwork() { }
+
+	void set_geometry_frozen(bool frozen) {
+		m_geometry_frozen = frozen;
+	}
+
+	bool geometry_frozen() const {
+		return m_geometry_frozen;
+	}
+
+	bool can_jit_density() const {
+		return m_grid->max_level() >= 1.0f && m_grid->max_level_gpu() == nullptr && tcnn::supports_jit_fusion();
+	}
 
 	// Read at every forward pass, so changes to the pointee apply without a reset.
 	void set_fd_tap_cells_source(const float* tap_cells) {
@@ -448,20 +501,30 @@ public:
 		uint32_t batch_size = input.n();
 		// Chunk large inference batches so the 5x FD-tap workspace never bloats the persistent arena.
 		constexpr uint32_t MAX_INFERENCE_CHUNK = 1u << 18;
+		const bool use_jit_density = can_jit_density();
+		ScopeGuard density_jit_guard;
+		if (use_jit_density) {
+			m_density_model->set_jit_fusion(true);
+			density_jit_guard = m_density_model->jit_guard(stream, use_inference_params);
+		}
 		if (batch_size > MAX_INFERENCE_CHUNK && input.layout() == tcnn::CM && output.layout() == tcnn::CM) {
 			for (uint32_t offset = 0; offset < batch_size; offset += MAX_INFERENCE_CHUNK) {
 				uint32_t chunk = std::min(MAX_INFERENCE_CHUNK, batch_size - offset);
 				auto in_slice = input.slice_cols(offset, chunk);
 				auto out_slice = output.slice_cols(offset, chunk);
-				inference_mixed_precision_impl(stream, in_slice, out_slice, use_inference_params);
+				inference_mixed_precision_chunk(stream, in_slice, out_slice, use_inference_params, use_jit_density);
 			}
 			return;
 		}
+		inference_mixed_precision_chunk(stream, input, output, use_inference_params, use_jit_density);
+	}
+
+	void inference_mixed_precision_chunk(cudaStream_t stream, const GPUMatrixDynamic<float>& input, GPUMatrixDynamic<T>& output, bool use_inference_params, bool use_jit_density) {
+		uint32_t batch_size = input.n();
 		uint32_t n_taps = batch_size * N_FD_TAPS;
 		const float a = fd_offset();
 
 		GPUMatrix<float> taps{3, n_taps, stream};
-		GPUMatrixDynamic<T> sdf_network_input{m_pos_encoding->padded_output_width(), n_taps, stream, m_pos_encoding->preferred_output_layout()};
 		GPUMatrixDynamic<T> sdf_network_output{m_density_network->padded_output_width(), n_taps, stream, m_dir_encoding->preferred_output_layout()};
 		GPUMatrixDynamic<T> rgb_network_input{m_rgb_network_input_width, batch_size, stream, m_dir_encoding->preferred_output_layout()};
 		GPUMatrix<float> dir_encoding_input{m_dir_encoding->input_width(), batch_size, stream};
@@ -469,8 +532,13 @@ public:
 
 		linear_kernel(expand_fd_taps, 0, stream, batch_size, input.data(), strides_of(input), a, taps.data());
 
-		m_pos_encoding->inference_mixed_precision(stream, taps, sdf_network_input, use_inference_params);
-		m_density_network->inference_mixed_precision(stream, sdf_network_input, sdf_network_output, use_inference_params);
+		if (use_jit_density) {
+			m_density_model->inference_mixed_precision(stream, taps, sdf_network_output, use_inference_params);
+		} else {
+			GPUMatrixDynamic<T> sdf_network_input{m_pos_encoding->padded_output_width(), n_taps, stream, m_pos_encoding->preferred_output_layout()};
+			m_pos_encoding->inference_mixed_precision(stream, taps, sdf_network_input, use_inference_params);
+			m_density_network->inference_mixed_precision(stream, sdf_network_input, sdf_network_output, use_inference_params);
+		}
 
 		linear_kernel(reduce_fd_taps<T>, 0, stream,
 			batch_size, m_density_network->padded_output_width(), colour_reads_anisotropy(), m_n_passthrough_dims, m_dir_offset, a,
@@ -506,17 +574,64 @@ public:
 
 		auto forward = std::make_unique<ForwardContext>();
 		forward->a = fd_offset();
+		const bool freeze_geom = m_geometry_frozen && !prepare_input_gradients;
+
+		forward->rgb_network_input = GPUMatrixDynamic<T>{m_rgb_network_input_width, batch_size, stream, m_dir_encoding->preferred_output_layout()};
+
+		if (freeze_geom) {
+			GPUMatrix<float> taps{3, n_taps, stream};
+			GPUMatrixDynamic<T> sdf_out{m_density_network->padded_output_width(), n_taps, stream, m_dir_encoding->preferred_output_layout()};
+			GPUMatrix<float> dir_in{m_dir_encoding->input_width(), batch_size, stream};
+			GPUMatrix<float> fd{4, batch_size, stream};
+
+			linear_kernel(expand_fd_taps, 0, stream, batch_size, input.data(), strides_of(input), forward->a, taps.data());
+			if (can_jit_density()) {
+				m_density_model->set_jit_fusion(true);
+				m_density_model->inference_mixed_precision(stream, taps, sdf_out, use_inference_params);
+			} else {
+				GPUMatrixDynamic<T> sdf_in{m_pos_encoding->padded_output_width(), n_taps, stream, m_pos_encoding->preferred_output_layout()};
+				m_pos_encoding->inference_mixed_precision(stream, taps, sdf_in, use_inference_params);
+				m_density_network->inference_mixed_precision(stream, sdf_in, sdf_out, use_inference_params);
+			}
+
+			linear_kernel(reduce_fd_taps<T>, 0, stream,
+				batch_size, m_density_network->padded_output_width(), colour_reads_anisotropy(), m_n_passthrough_dims, m_dir_offset, forward->a,
+				sdf_out.data(), strides_of(sdf_out),
+				input.data(), strides_of(input),
+				forward->rgb_network_input.data(), strides_of(forward->rgb_network_input),
+				dir_in.data(), strides_of(dir_in),
+				(vec4*)fd.data()
+			);
+			gather_latents(stream, input, dir_in, use_inference_params);
+
+			auto dir_out = forward->rgb_network_input.slice_rows(m_density_network->padded_output_width(), m_dir_encoding->padded_output_width());
+			m_dir_encoding->inference_mixed_precision(stream, dir_in, dir_out, use_inference_params);
+
+			if (output) {
+				forward->rgb_network_output = GPUMatrixDynamic<T>{output->data(), m_rgb_network->padded_output_width(), batch_size, output->layout()};
+			}
+			forward->rgb_network_ctx = m_rgb_network->forward(stream, forward->rgb_network_input, output ? &forward->rgb_network_output : nullptr, use_inference_params, false);
+
+			if (output) {
+				linear_kernel(write_sdf_and_fd<T>, 0, stream,
+					batch_size,
+					sdf_out.data(), strides_of(sdf_out),
+					(const vec4*)fd.data(),
+					output->data(), strides_of(*output)
+				);
+			}
+			return forward;
+		}
 
 		forward->taps = GPUMatrix<float>{3, n_taps, stream};
 		forward->density_network_input = GPUMatrixDynamic<T>{m_pos_encoding->padded_output_width(), n_taps, stream, m_pos_encoding->preferred_output_layout()};
 		forward->density_network_output = GPUMatrixDynamic<T>{m_density_network->padded_output_width(), n_taps, stream, m_dir_encoding->preferred_output_layout()};
-		forward->rgb_network_input = GPUMatrixDynamic<T>{m_rgb_network_input_width, batch_size, stream, m_dir_encoding->preferred_output_layout()};
 		forward->dir_encoding_input = GPUMatrix<float>{m_dir_encoding->input_width(), batch_size, stream};
 		forward->fd = GPUMatrix<float>{4, batch_size, stream};
 
 		linear_kernel(expand_fd_taps, 0, stream, batch_size, input.data(), strides_of(input), forward->a, forward->taps.data());
 
-		forward->pos_encoding_ctx = m_pos_encoding->forward(stream, forward->taps, &forward->density_network_input, use_inference_params, true);
+		forward->pos_encoding_ctx = m_pos_encoding->forward(stream, forward->taps, &forward->density_network_input, use_inference_params, prepare_input_gradients);
 		forward->density_network_ctx = m_density_network->forward(stream, forward->density_network_input, &forward->density_network_output, use_inference_params, true);
 
 		linear_kernel(reduce_fd_taps<T>, 0, stream,
@@ -530,7 +645,7 @@ public:
 		gather_latents(stream, input, forward->dir_encoding_input, use_inference_params);
 
 		auto dir_out = forward->rgb_network_input.slice_rows(m_density_network->padded_output_width(), m_dir_encoding->padded_output_width());
-		forward->dir_encoding_ctx = m_dir_encoding->forward(stream, forward->dir_encoding_input, &dir_out, use_inference_params, true);
+		forward->dir_encoding_ctx = m_dir_encoding->forward(stream, forward->dir_encoding_input, &dir_out, use_inference_params, prepare_input_gradients || !m_can_bypass_dir_bwd);
 
 		if (output) {
 			forward->rgb_network_output = GPUMatrixDynamic<T>{output->data(), m_rgb_network->padded_output_width(), batch_size, output->layout()};
@@ -566,48 +681,81 @@ public:
 		uint32_t n_taps = batch_size * N_FD_TAPS;
 
 		GPUMatrix<T> dL_drgb{m_rgb_network->padded_output_width(), batch_size, stream};
-		CUDA_CHECK_THROW(cudaMemsetAsync(dL_drgb.data(), 0, dL_drgb.n_bytes(), stream));
-		linear_kernel(extract_rgb<T>, 0, stream,
-			batch_size*3, dL_drgb.m(), dL_doutput.m(), dL_doutput.data(), dL_drgb.data()
+		linear_kernel(extract_rgb_and_zero_pad<T>, 0, stream,
+			batch_size, dL_drgb.m(), dL_doutput.m(), dL_doutput.data(), dL_drgb.data()
 		);
 
 		const GPUMatrixDynamic<T> rgb_network_output{(T*)output.data(), m_rgb_network->padded_output_width(), batch_size, output.layout()};
+		if (!forward.density_network_ctx && !dL_dinput) {
+			m_rgb_network->backward(stream, *forward.rgb_network_ctx, forward.rgb_network_input, rgb_network_output, dL_drgb, nullptr, use_inference_params, param_gradients_mode);
+			return;
+		}
+
 		GPUMatrixDynamic<T> dL_drgb_network_input{m_rgb_network_input_width, batch_size, stream, m_dir_encoding->preferred_output_layout()};
 		m_rgb_network->backward(stream, *forward.rgb_network_ctx, forward.rgb_network_input, rgb_network_output, dL_drgb, &dL_drgb_network_input, use_inference_params, param_gradients_mode);
 
-		GPUMatrixDynamic<T> dL_ddir_encoding_output = dL_drgb_network_input.slice_rows(m_density_network->padded_output_width(), m_dir_encoding->padded_output_width());
-		GPUMatrix<float> dL_ddir_encoding_input{m_dir_encoding->input_width(), batch_size, stream};
-		auto dir_out = forward.rgb_network_input.slice_rows(m_density_network->padded_output_width(), m_dir_encoding->padded_output_width());
-		m_dir_encoding->backward(
-			stream,
-			*forward.dir_encoding_ctx,
-			forward.dir_encoding_input,
-			dir_out,
-			dL_ddir_encoding_output,
-			&dL_ddir_encoding_input,
-			use_inference_params,
-			param_gradients_mode
-		);
-		if (m_n_latent_dims) {
-			backward_latents(stream, m_n_latent_dims, m_n_images, input, m_dir_offset + m_n_dir_dims, dL_ddir_encoding_input, DIR_ENCODING_EXTRA_ROW, param_gradients_mode, m_latent_gradients);
-		}
-
 		GPUMatrixDynamic<T> dL_ddensity_network_output{m_density_network->padded_output_width(), n_taps, stream, m_dir_encoding->preferred_output_layout()};
-		CUDA_CHECK_THROW(cudaMemsetAsync(dL_ddensity_network_output.data(), 0, dL_ddensity_network_output.n_bytes(), stream));
+		if (dL_ddensity_network_output.layout() == tcnn::RM) {
+			// Row 0 is completely overwritten for all 5 taps by scatter_fd_taps; only zero rows 1..m-1.
+			CUDA_CHECK_THROW(cudaMemsetAsync(
+				dL_ddensity_network_output.data() + n_taps,
+				0,
+				(size_t)(m_density_network->padded_output_width() - 1) * n_taps * sizeof(T),
+				stream
+			));
+		} else {
+			CUDA_CHECK_THROW(cudaMemsetAsync(dL_ddensity_network_output.data(), 0, dL_ddensity_network_output.n_bytes(), stream));
+		}
+		GPUMatrix<float> dL_ddir_encoding_input;
+		if (!dL_dinput && m_can_bypass_dir_bwd) {
+			if (m_n_latent_dims) {
+				backward_latents(stream, m_n_latent_dims, m_n_images, input, m_dir_offset + m_n_dir_dims, dL_drgb_network_input, m_dir_latent_row_in_rgb_in, param_gradients_mode, m_latent_gradients);
+			}
+			linear_kernel(scatter_fd_taps<T, T>, 0, stream,
+				batch_size, m_density_network->padded_output_width(), colour_reads_anisotropy(), forward.a,
+				(const vec4*)forward.fd.data(),
+				dL_doutput.data(), strides_of(dL_doutput),
+				dL_drgb_network_input.data(), strides_of(dL_drgb_network_input),
+				dL_drgb_network_input.data(), strides_of(dL_drgb_network_input),
+				m_dir_normal_row_in_rgb_in,
+				dL_ddensity_network_output.data(), strides_of(dL_ddensity_network_output)
+			);
+		} else {
+			GPUMatrixDynamic<T> dL_ddir_encoding_output = dL_drgb_network_input.slice_rows(m_density_network->padded_output_width(), m_dir_encoding->padded_output_width());
+			dL_ddir_encoding_input = GPUMatrix<float>{m_dir_encoding->input_width(), batch_size, stream};
+			auto dir_out = forward.rgb_network_input.slice_rows(m_density_network->padded_output_width(), m_dir_encoding->padded_output_width());
+			m_dir_encoding->backward(
+				stream,
+				*forward.dir_encoding_ctx,
+				forward.dir_encoding_input,
+				dir_out,
+				dL_ddir_encoding_output,
+				&dL_ddir_encoding_input,
+				use_inference_params,
+				param_gradients_mode
+			);
+			if (m_n_latent_dims) {
+				backward_latents(stream, m_n_latent_dims, m_n_images, input, m_dir_offset + m_n_dir_dims, dL_ddir_encoding_input, DIR_ENCODING_EXTRA_ROW, param_gradients_mode, m_latent_gradients);
+			}
 
-		linear_kernel(scatter_fd_taps<T>, 0, stream,
-			batch_size, m_density_network->padded_output_width(), colour_reads_anisotropy(), forward.a,
-			(const vec4*)forward.fd.data(),
-			dL_doutput.data(), strides_of(dL_doutput),
-			dL_drgb_network_input.data(), strides_of(dL_drgb_network_input),
-			dL_ddir_encoding_input.data(), strides_of(dL_ddir_encoding_input),
-			dL_ddensity_network_output.data(), strides_of(dL_ddensity_network_output)
-		);
+			linear_kernel(scatter_fd_taps<T, float>, 0, stream,
+				batch_size, m_density_network->padded_output_width(), colour_reads_anisotropy(), forward.a,
+				(const vec4*)forward.fd.data(),
+				dL_doutput.data(), strides_of(dL_doutput),
+				dL_drgb_network_input.data(), strides_of(dL_drgb_network_input),
+				dL_ddir_encoding_input.data(), strides_of(dL_ddir_encoding_input),
+				3u,
+				dL_ddensity_network_output.data(), strides_of(dL_ddensity_network_output)
+			);
+		}
 
 		GPUMatrixDynamic<T> dL_ddensity_network_input{m_pos_encoding->padded_output_width(), n_taps, stream, m_pos_encoding->preferred_output_layout()};
 		m_density_network->backward(stream, *forward.density_network_ctx, forward.density_network_input, forward.density_network_output, dL_ddensity_network_output, &dL_ddensity_network_input, use_inference_params, param_gradients_mode);
 
-		GPUMatrix<float> dL_dtaps{3, n_taps, stream};
+		GPUMatrix<float> dL_dtaps;
+		if (dL_dinput) {
+			dL_dtaps = GPUMatrix<float>{3, n_taps, stream};
+		}
 		m_pos_encoding->backward(
 			stream,
 			*forward.pos_encoding_ctx,
@@ -630,12 +778,12 @@ public:
 		}
 	}
 
-	void density(cudaStream_t stream, const GPUMatrixDynamic<float>& input, GPUMatrixDynamic<T>& output, bool use_inference_params = true) {
+	void density(cudaStream_t stream, const GPUMatrixDynamic<float>& input, GPUMatrixDynamic<T>& output, bool use_inference_params = true, bool allow_jit = true) {
 		if (input.layout() != CM) {
 			throw std::runtime_error("NerfNetwork::density input must be in column major format.");
 		}
 
-		m_density_model->set_jit_fusion(this->jit_fusion());
+		m_density_model->set_jit_fusion(allow_jit && can_jit_density());
 		m_density_model->inference_mixed_precision(stream, input.slice_rows(0, m_pos_encoding->input_width()), output, use_inference_params);
 	}
 
@@ -808,6 +956,10 @@ private:
 	uint32_t m_dir_offset;
 	uint32_t m_n_latent_dims;
 	uint32_t m_n_images;
+	bool m_geometry_frozen = false;
+	bool m_can_bypass_dir_bwd = false;
+	uint32_t m_dir_normal_row_in_rgb_in = 0;
+	uint32_t m_dir_latent_row_in_rgb_in = 0;
 	T* m_latents = nullptr;
 	T* m_latents_inference = nullptr;
 	T* m_latent_gradients = nullptr;

@@ -122,8 +122,6 @@ public:
 
 		auto& loss_input = m_perturbation_sigma > 0 ? forward->perturbed_output : forward->output;
 
-		forward->L = GPUMatrix<float>{m_model->padded_output_width(), batch_size, stream};
-
 		if (external_dL_dy) {
 			CHECK_THROW(external_dL_dy->m() == m_model->padded_output_width());
 			CHECK_THROW(external_dL_dy->n() == batch_size);
@@ -133,6 +131,7 @@ public:
 			CHECK_THROW(input.n() == target.n());
 			CHECK_THROW(m_model->output_width() == target.m());
 
+			forward->L = GPUMatrix<float>{m_model->padded_output_width(), batch_size, stream};
 			forward->dL_doutput = GPUMatrix<COMPUTE_T>{m_model->padded_output_width(), batch_size, stream};
 			m_loss->evaluate(stream, loss_scale, loss_input, target, forward->L, forward->dL_doutput, data_pdf);
 		}

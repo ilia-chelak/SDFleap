@@ -168,9 +168,8 @@ public:
 		const uint32_t dir_width = m_dir_encoding->padded_output_width();
 
 		GPUMatrix<T> dL_drgb{m_rgb_network->padded_output_width(), batch_size, stream};
-		CUDA_CHECK_THROW(cudaMemsetAsync(dL_drgb.data(), 0, dL_drgb.n_bytes(), stream));
-		linear_kernel(extract_rgb<T>, 0, stream,
-			batch_size*3, dL_drgb.m(), dL_doutput.m(), dL_doutput.data(), dL_drgb.data()
+		linear_kernel(extract_rgb_and_zero_pad<T>, 0, stream,
+			batch_size, dL_drgb.m(), dL_doutput.m(), dL_doutput.data(), dL_drgb.data()
 		);
 
 		const GPUMatrixDynamic<T> rgb_network_output{(T*)output.data(), m_rgb_network->padded_output_width(), batch_size, output.layout()};

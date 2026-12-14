@@ -50,6 +50,23 @@ inline TCNN_HOST_DEVICE float grid_level_weight(float max_level, uint32_t level)
 	return 0.5f * (1.0f - cosf(PI() * fminf(fmaxf(max_level - (float)level, 0.0f), 1.0f)));
 }
 
+template <uint32_t N_POS_DIMS>
+inline __device__ bool is_hashed_pow2(GridType grid_type, uint32_t hashmap_size, uint32_t resolution) {
+	if (grid_type != GridType::Hash || (hashmap_size & (hashmap_size - 1u)) != 0u) {
+		return false;
+	}
+	constexpr uint32_t MAX_BASES[] = { 0x0, 0xFFFFFFFF, 0xFFFF, 0x659, 0xFF, 0x54, 0x28, 0x17, 0xF, 0xB, 0x9 };
+	if (resolution > MAX_BASES[N_POS_DIMS]) {
+		return true;
+	}
+	uint32_t stride = 1;
+	TCNN_PRAGMA_UNROLL
+	for (uint32_t d = 0; d < N_POS_DIMS; ++d) {
+		stride *= resolution;
+	}
+	return hashmap_size < stride;
+}
+
 template <typename T, uint32_t N_POS_DIMS, uint32_t N_FEATURES_PER_LEVEL, HashType HASH_TYPE>
 __global__ void kernel_grid(
 	const uint32_t num_elements,
@@ -150,23 +167,55 @@ __global__ void kernel_grid(
 		// N-linear interpolation
 		tvec<T, N_FEATURES_PER_LEVEL, PARAMS_ALIGNED ? sizeof(T) * N_FEATURES_PER_LEVEL : sizeof(T)> result = {};
 
-		TCNN_PRAGMA_UNROLL
-		for (uint32_t idx = 0; idx < (1 << N_POS_DIMS); ++idx) {
-			float weight = 1;
-			uvec<N_POS_DIMS> pos_grid_local;
-
+		if (HASH_TYPE == HashType::CoherentPrime && N_POS_DIMS <= 4 && is_hashed_pow2<N_POS_DIMS>(grid_type, hashmap_size, resolution)) {
+			constexpr uint32_t factors[4] = { 1u, 2654435761u, 805459861u, 3674653429u };
+			const uint32_t mask = hashmap_size - 1u;
+			uint32_t h0[N_POS_DIMS], h1[N_POS_DIMS];
+			float w0[N_POS_DIMS], w1[N_POS_DIMS];
 			TCNN_PRAGMA_UNROLL
 			for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
-				if ((idx & (1<<dim)) == 0) {
-					weight *= 1 - pos[dim];
-					pos_grid_local[dim] = pos_grid[dim];
-				} else {
-					weight *= pos[dim];
-					pos_grid_local[dim] = pos_grid[dim] + 1;
-				}
+				h0[dim] = pos_grid[dim] * factors[dim];
+				h1[dim] = (pos_grid[dim] + 1u) * factors[dim];
+				w0[dim] = 1.0f - pos[dim];
+				w1[dim] = pos[dim];
 			}
+			TCNN_PRAGMA_UNROLL
+			for (uint32_t idx = 0; idx < (1u << N_POS_DIMS); ++idx) {
+				float weight = 1.0f;
+				uint32_t h = 0u;
+				TCNN_PRAGMA_UNROLL
+				for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+					if ((idx & (1u << dim)) == 0u) {
+						weight *= w0[dim];
+						h ^= h0[dim];
+					} else {
+						weight *= w1[dim];
+						h ^= h1[dim];
+					}
+				}
+				const uint32_t index = (h & mask) * N_FEATURES_PER_LEVEL;
+				auto val = *(const tvec<T, N_FEATURES_PER_LEVEL, PARAMS_ALIGNED ? sizeof(T) * N_FEATURES_PER_LEVEL : sizeof(T)>*)&grid[index];
+				result = fma((T)weight, val, result);
+			}
+		} else {
+			TCNN_PRAGMA_UNROLL
+			for (uint32_t idx = 0; idx < (1 << N_POS_DIMS); ++idx) {
+				float weight = 1;
+				uvec<N_POS_DIMS> pos_grid_local;
 
-			result = fma((T)weight, grid_val(pos_grid_local), result);
+				TCNN_PRAGMA_UNROLL
+				for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+					if ((idx & (1<<dim)) == 0) {
+						weight *= 1 - pos[dim];
+						pos_grid_local[dim] = pos_grid[dim];
+					} else {
+						weight *= pos[dim];
+						pos_grid_local[dim] = pos_grid[dim] + 1;
+					}
+				}
+
+				result = fma((T)weight, grid_val(pos_grid_local), result);
+			}
 		}
 
 		TCNN_PRAGMA_UNROLL
@@ -218,6 +267,172 @@ __global__ void kernel_grid(
 	}
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+inline __device__ void warp_atomic_add_half2(__half* __restrict__ grid_gradient, uint32_t index, float gx, float gy) {
+	const uint32_t active = __activemask();
+	const uint32_t peers = __match_any_sync(active, index);
+	const uint32_t count = __popc(peers);
+	if (count == 1u) {
+		atomicAdd((__half2*)(grid_gradient + index), __floats2half2_rn(gx, gy));
+		return;
+	}
+	const uint32_t lane = threadIdx.x & 31u;
+	const uint32_t leader = __ffs(peers) - 1u;
+	const uint32_t shifted = peers >> leader;
+	if ((shifted & (shifted + 1u)) == 0u) {
+		const uint32_t rank = lane - leader;
+		for (uint32_t offset = 1u; offset < count; offset <<= 1u) {
+			const float sx = __shfl_down_sync(peers, gx, offset);
+			const float sy = __shfl_down_sync(peers, gy, offset);
+			if (rank + offset < count) {
+				gx += sx;
+				gy += sy;
+			}
+		}
+		if (lane == leader) {
+			atomicAdd((__half2*)(grid_gradient + index), __floats2half2_rn(gx, gy));
+		}
+		return;
+	}
+	uint32_t rem = peers ^ (1u << leader);
+	while (rem) {
+		const uint32_t src = __ffs(rem) - 1u;
+		const float sx = __shfl_sync(peers, gx, src);
+		const float sy = __shfl_sync(peers, gy, src);
+		if (lane == leader) {
+			gx += sx;
+			gy += sy;
+		}
+		rem &= rem - 1u;
+	}
+	if (lane == leader) {
+		atomicAdd((__half2*)(grid_gradient + index), __floats2half2_rn(gx, gy));
+	}
+}
+#endif
+
+template <typename T, typename GRAD_T, uint32_t N_POS_DIMS, uint32_t N_FEATURES_PER_LEVEL, uint32_t N_FEATURES_PER_THREAD, HashType HASH_TYPE>
+inline __device__ std::enable_if_t<std::is_same<GRAD_T, __half>::value && N_FEATURES_PER_THREAD == 2>
+grid_backward_nlinear(
+	const GridType grid_type,
+	const uint32_t hashmap_size,
+	const uint32_t resolution,
+	const uint32_t feature,
+	const float (&pos)[N_POS_DIMS],
+	const uvec<N_POS_DIMS>& pos_grid,
+	const tvec<T, N_FEATURES_PER_THREAD>& grad,
+	GRAD_T* __restrict__ grid_gradient
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+	const float gx = (float)grad[0];
+	const float gy = (float)grad[1];
+	uint32_t parity = 0u;
+	TCNN_PRAGMA_UNROLL
+	for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+		parity |= (pos_grid[dim] & 1u) << dim;
+	}
+	if (HASH_TYPE == HashType::CoherentPrime && N_POS_DIMS <= 4 && is_hashed_pow2<N_POS_DIMS>(grid_type, hashmap_size, resolution)) {
+		constexpr uint32_t factors[4] = { 1u, 2654435761u, 805459861u, 3674653429u };
+		const uint32_t mask = hashmap_size - 1u;
+		uint32_t h0[N_POS_DIMS], h1[N_POS_DIMS];
+		float w0[N_POS_DIMS], w1[N_POS_DIMS];
+		TCNN_PRAGMA_UNROLL
+		for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+			h0[dim] = pos_grid[dim] * factors[dim];
+			h1[dim] = (pos_grid[dim] + 1u) * factors[dim];
+			w0[dim] = 1.0f - pos[dim];
+			w1[dim] = pos[dim];
+		}
+		TCNN_PRAGMA_UNROLL
+		for (uint32_t p_idx = 0; p_idx < (1u << N_POS_DIMS); ++p_idx) {
+			const uint32_t idx = p_idx ^ parity;
+			float weight = 1.0f;
+			uint32_t h = 0u;
+			TCNN_PRAGMA_UNROLL
+			for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+				if ((idx & (1u << dim)) == 0u) {
+					weight *= w0[dim];
+					h ^= h0[dim];
+				} else {
+					weight *= w1[dim];
+					h ^= h1[dim];
+				}
+			}
+			const uint32_t index = (h & mask) * N_FEATURES_PER_LEVEL + feature;
+			warp_atomic_add_half2(grid_gradient, index, weight * gx, weight * gy);
+		}
+	} else {
+		TCNN_PRAGMA_UNROLL
+		for (uint32_t p_idx = 0; p_idx < (1u << N_POS_DIMS); ++p_idx) {
+			const uint32_t idx = p_idx ^ parity;
+			float weight = 1.0f;
+			uvec<N_POS_DIMS> pos_grid_local;
+			TCNN_PRAGMA_UNROLL
+			for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+				if ((idx & (1u << dim)) == 0u) {
+					weight *= 1.0f - pos[dim];
+					pos_grid_local[dim] = pos_grid[dim];
+				} else {
+					weight *= pos[dim];
+					pos_grid_local[dim] = pos_grid[dim] + 1u;
+				}
+			}
+			const uint32_t index = grid_index<N_POS_DIMS, HASH_TYPE>(grid_type, hashmap_size, resolution, pos_grid_local) * N_FEATURES_PER_LEVEL + feature;
+			warp_atomic_add_half2(grid_gradient, index, weight * gx, weight * gy);
+		}
+	}
+#else
+	TCNN_PRAGMA_UNROLL
+	for (uint32_t idx = 0; idx < (1u << N_POS_DIMS); ++idx) {
+		float weight = 1.0f;
+		uvec<N_POS_DIMS> pos_grid_local;
+		TCNN_PRAGMA_UNROLL
+		for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+			if ((idx & (1u << dim)) == 0u) {
+				weight *= 1.0f - pos[dim];
+				pos_grid_local[dim] = pos_grid[dim];
+			} else {
+				weight *= pos[dim];
+				pos_grid_local[dim] = pos_grid[dim] + 1u;
+			}
+		}
+		const uint32_t index = grid_index<N_POS_DIMS, HASH_TYPE>(grid_type, hashmap_size, resolution, pos_grid_local) * N_FEATURES_PER_LEVEL + feature;
+		atomic_add_gmem(grid_gradient + index, (GRAD_T)weight * grad);
+	}
+#endif
+}
+
+template <typename T, typename GRAD_T, uint32_t N_POS_DIMS, uint32_t N_FEATURES_PER_LEVEL, uint32_t N_FEATURES_PER_THREAD, HashType HASH_TYPE>
+inline __device__ std::enable_if_t<!(std::is_same<GRAD_T, __half>::value && N_FEATURES_PER_THREAD == 2)>
+grid_backward_nlinear(
+	const GridType grid_type,
+	const uint32_t hashmap_size,
+	const uint32_t resolution,
+	const uint32_t feature,
+	const float (&pos)[N_POS_DIMS],
+	const uvec<N_POS_DIMS>& pos_grid,
+	const tvec<GRAD_T, N_FEATURES_PER_THREAD>& grad,
+	GRAD_T* __restrict__ grid_gradient
+) {
+	TCNN_PRAGMA_UNROLL
+	for (uint32_t idx = 0; idx < (1u << N_POS_DIMS); ++idx) {
+		float weight = 1.0f;
+		uvec<N_POS_DIMS> pos_grid_local;
+		TCNN_PRAGMA_UNROLL
+		for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
+			if ((idx & (1u << dim)) == 0u) {
+				weight *= 1.0f - pos[dim];
+				pos_grid_local[dim] = pos_grid[dim];
+			} else {
+				weight *= pos[dim];
+				pos_grid_local[dim] = pos_grid[dim] + 1u;
+			}
+		}
+		const uint32_t index = grid_index<N_POS_DIMS, HASH_TYPE>(grid_type, hashmap_size, resolution, pos_grid_local) * N_FEATURES_PER_LEVEL + feature;
+		atomic_add_gmem(grid_gradient + index, (GRAD_T)weight * grad);
+	}
+}
+
 template <typename T, typename GRAD_T, uint32_t N_POS_DIMS, uint32_t N_FEATURES_PER_LEVEL, uint32_t N_FEATURES_PER_THREAD, HashType HASH_TYPE>
 __global__ void kernel_grid_backward(
 	const uint32_t num_elements,
@@ -252,15 +467,29 @@ __global__ void kernel_grid_backward(
 		return;
 	}
 
+	tvec<T, N_FEATURES_PER_THREAD> grad;
+	bool any_nonzero = false;
+
+	TCNN_PRAGMA_UNROLL
+	for (uint32_t f = 0; f < N_FEATURES_PER_THREAD; ++f) {
+		const float g = level_weight * (float)dL_dy[i + (level * N_FEATURES_PER_LEVEL + feature + f) * num_elements];
+		grad[f] = (T)g;
+		any_nonzero |= (g != 0.0f);
+	}
+
+	if (!any_nonzero) {
+		return;
+	}
+
 	grid_gradient += offset_table.data[level] * N_FEATURES_PER_LEVEL;
 	const uint32_t hashmap_size = offset_table.data[level + 1] - offset_table.data[level];
 
 	const float scale = grid_scale(level, log2_per_level_scale, base_resolution);
 	const uint32_t resolution = grid_resolution(scale);
 
-	auto add_grid_gradient = [&](const uvec<N_POS_DIMS>& local_pos, const tvec<GRAD_T, N_FEATURES_PER_THREAD>& grad, const float weight) {
+	auto add_grid_gradient = [&](const uvec<N_POS_DIMS>& local_pos, const tvec<GRAD_T, N_FEATURES_PER_THREAD>& grad_val, const float weight) {
 		uint32_t index = grid_index<N_POS_DIMS, HASH_TYPE>(grid_type, hashmap_size, resolution, local_pos) * N_FEATURES_PER_LEVEL + feature;
-		atomic_add_gmem(grid_gradient + index, (GRAD_T)weight * grad);
+		atomic_add_gmem(grid_gradient + index, (GRAD_T)weight * grad_val);
 	};
 
 	float pos[N_POS_DIMS];
@@ -276,13 +505,6 @@ __global__ void kernel_grid_backward(
 		for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
 			pos_fract(positions_in(dim, i), &pos[dim], &pos_grid[dim], scale, smoothstep);
 		}
-	}
-
-	tvec<T, N_FEATURES_PER_THREAD> grad;
-
-	TCNN_PRAGMA_UNROLL
-	for (uint32_t f = 0; f < N_FEATURES_PER_THREAD; ++f) {
-		grad[f] = (T)(level_weight * (float)dL_dy[i + (level * N_FEATURES_PER_LEVEL + feature + f) * num_elements]);
 	}
 
 	if (interpolation_type == InterpolationType::Nearest) {
@@ -307,25 +529,10 @@ __global__ void kernel_grid_backward(
 		return;
 	}
 
-	// N-linear interpolation
-	TCNN_PRAGMA_UNROLL
-	for (uint32_t idx = 0; idx < (1 << N_POS_DIMS); ++idx) {
-		float weight = 1;
-		uvec<N_POS_DIMS> pos_grid_local;
-
-		TCNN_PRAGMA_UNROLL
-		for (uint32_t dim = 0; dim < N_POS_DIMS; ++dim) {
-			if ((idx & (1<<dim)) == 0) {
-				weight *= 1 - pos[dim];
-				pos_grid_local[dim] = pos_grid[dim];
-			} else {
-				weight *= pos[dim];
-				pos_grid_local[dim] = pos_grid[dim] + 1;
-			}
-		}
-
-		add_grid_gradient(pos_grid_local, grad, weight);
-	}
+	// N-linear interpolation (with parity-ordered warp aggregation for half2 on SM 7.0+)
+	grid_backward_nlinear<T, GRAD_T, N_POS_DIMS, N_FEATURES_PER_LEVEL, N_FEATURES_PER_THREAD, HASH_TYPE>(
+		grid_type, hashmap_size, resolution, feature, pos, pos_grid, grad, grid_gradient
+	);
 }
 
 template <typename T, uint32_t N_POS_DIMS>

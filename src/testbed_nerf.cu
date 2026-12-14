@@ -662,47 +662,97 @@ __global__ void composite_render_background_nerf(
 	frame_buffer[i] = rgba;
 }
 
-// The sample count is a budget over the ray's occupied span, and the spacing falls out of it.
-inline __device__ uint32_t occupied_numsteps(
-	const vec3& o, const vec3& d, const vec2& tminmax, const BoundingBox& aabb, const uint8_t* __restrict__ density_grid, uint32_t max_mip, uint32_t n_samples_per_ray, float& dt
-) {
-	float occupied_span = 0.0f;
-	for_each_occupied_segment(o, d, tminmax, aabb, density_grid, max_mip, [&](float, float len) {
-		occupied_span += len;
-	});
-	const uint32_t numsteps = min((uint32_t)(occupied_span / MIN_SAMPLE_SPACING()), n_samples_per_ray);
-	dt = numsteps > 0 ? occupied_span / numsteps : 0.0f;
-	return numsteps;
-}
+struct NerfRayBatch {
+	uint32_t* ray_counter;
+	uint32_t* numsteps_counter;
+	uint32_t* ray_indices;
+	Ray* rays;
+	uint32_t* numsteps;
+	PitchedPtr<NerfCoordinate> coords;
+};
 
-// Returns the number of lattice samples written. Slots after them, up to n_slots, are filled inside the aabb because they are evaluated before being written.
-inline __device__ uint32_t write_occupied_samples(
-	const vec3& o,
+inline __device__ void sample_occupied_ray(
+	const NerfRayBatch& batch,
+	uint32_t ray_index,
+	const Ray& ray,
 	const vec3& d,
 	const vec2& tminmax,
 	const BoundingBox& aabb,
 	const uint8_t* __restrict__ density_grid,
 	uint32_t max_mip,
-	uint32_t numsteps,
-	float dt,
+	uint32_t n_samples_per_ray,
+	uint32_t n_importance,
+	bool keep_short_rays,
 	float phase,
-	uint32_t n_slots,
 	const float* extra_dims,
-	PitchedPtr<NerfCoordinate> coords_out
+	uint32_t max_samples = UINT32_MAX,
+	float* max_level_ptr = nullptr,
+	float max_level = 1.0f
 ) {
+	static constexpr uint32_t MAX_CACHED_SEGS = 32;
+	float seg_t[MAX_CACHED_SEGS];
+	float seg_len[MAX_CACHED_SEGS] = {};
+	uint32_t n_segs = 0;
+	float prev_end = -1.0f;
+	float occupied_span = 0.0f;
+	for_each_occupied_segment(ray.o, d, tminmax, aabb, density_grid, max_mip, [&](float t, float len) {
+		occupied_span += len;
+		if (n_segs > MAX_CACHED_SEGS) return;
+		if (n_segs > 0 && t - prev_end <= 2.0f * VOXEL_EPS()) {
+			seg_len[n_segs - 1] += len;
+		} else if (n_segs < MAX_CACHED_SEGS) {
+			seg_t[n_segs] = t;
+			seg_len[n_segs] = len;
+			++n_segs;
+		} else {
+			++n_segs;
+		}
+		prev_end = t + len;
+	});
+	const uint32_t numsteps = min((uint32_t)(occupied_span / MIN_SAMPLE_SPACING()), n_samples_per_ray);
+	if (numsteps < 2 && !keep_short_rays) {
+		return;
+	}
+	// Reserve both importance rounds only for rays long enough to build a CDF.
+	const uint32_t n_slots = numsteps + (numsteps < 2 ? 0 : 2 * n_importance);
+	const uint32_t base = atomicAdd(batch.numsteps_counter, n_slots);
+	if (base + n_slots > max_samples) {
+		return;
+	}
+
+	const uint32_t ray_idx = atomicAdd(batch.ray_counter, 1);
+	batch.ray_indices[ray_idx] = ray_index;
+	batch.rays[ray_idx] = ray;
+	auto coords_out = batch.coords;
+	coords_out += base;
+
+	const float dt = numsteps > 0 ? occupied_span / numsteps : 0.0f;
 	const vec3 warped_dir = warp_direction(d);
 	OccupiedLattice lattice{numsteps, dt, phase};
-	for_each_occupied_segment(o, d, tminmax, aabb, density_grid, max_mip, [&](float t, float len) {
+	auto emit = [&](float t, float len) {
 		lattice.segment(t, len, [&](uint32_t k, float ts) {
-			coords_out(k)->set_with_optional_extra_dims(warp_position(o + ts * d, aabb), warped_dir, warp_dt(dt), extra_dims, coords_out.stride_in_bytes);
+			coords_out(k)->set_with_optional_extra_dims(warp_position(ray.o + ts * d, aabb), warped_dir, warp_dt(dt), extra_dims, coords_out.stride_in_bytes);
 		});
-	});
-	// j is 0 when numsteps is (train_envmap, background), so slot 0 is not a safe source.
-	const vec3 fill_pos = o + tminmax.x * d;
+	};
+	if (n_segs <= MAX_CACHED_SEGS) {
+		for (uint32_t s = 0; s < n_segs; ++s) {
+			emit(seg_t[s], seg_len[s]);
+		}
+	} else {
+		for_each_occupied_segment(ray.o, d, tminmax, aabb, density_grid, max_mip, emit);
+	}
+	// Reserved slots are evaluated before the importance rounds fill them.
+	const vec3 fill_pos = ray.o + tminmax.x * d;
 	for (uint32_t k = lattice.j; k < n_slots; ++k) {
 		coords_out(k)->set_with_optional_extra_dims(warp_position(fill_pos, aabb), warped_dir, warp_dt(dt), extra_dims, coords_out.stride_in_bytes);
 	}
-	return lattice.j;
+	batch.numsteps[ray_idx * 2 + 0] = lattice.j;
+	batch.numsteps[ray_idx * 2 + 1] = base;
+	if (max_level_ptr) {
+		for (uint32_t k = 0; k < n_slots; ++k) {
+			max_level_ptr[base + k] = max_level;
+		}
+	}
 }
 
 __global__ void generate_training_samples_nerf(
@@ -711,12 +761,7 @@ __global__ void generate_training_samples_nerf(
 	const uint32_t max_samples,
 	const uint32_t n_rays_total,
 	default_rng_t rng,
-	uint32_t* __restrict__ ray_counter,
-	uint32_t* __restrict__ numsteps_counter,
-	uint32_t* __restrict__ ray_indices_out,
-	Ray* __restrict__ rays_out_unnormalized,
-	uint32_t* __restrict__ numsteps_out,
-	PitchedPtr<NerfCoordinate> coords_out,
+	NerfRayBatch batch,
 	const uint32_t n_training_images,
 	const TrainingImageMetadata* __restrict__ metadata,
 	const TrainingXForm* training_xforms,
@@ -805,36 +850,11 @@ __global__ void generate_training_samples_nerf(
 	// The near distance prevents learning of camera-specific fudge right in front of the camera
 	tminmax.x = fmaxf(tminmax.x, 0.0f);
 
-	float dt;
-	uint32_t numsteps = occupied_numsteps(ray_unnormalized.o, ray_d_normalized, tminmax, aabb, density_grid, max_mip, n_samples_per_ray, dt);
-	if (numsteps < 2 && !train_envmap && !use_background) {
-		return;
-	}
-	// Slots for the importance rounds have to be reserved here; taking them later would
-	// need a prefix scan over rays. Rays too short to build a CDF from get none.
-	uint32_t n_extra = numsteps < 2 ? 0 : 2 * n_importance;
-	uint32_t base = atomicAdd(numsteps_counter, numsteps + n_extra); // first entry in the array is a counter
-	if (base + numsteps + n_extra > max_samples) {
-		return;
-	}
-
-	coords_out += base;
-
-	uint32_t ray_idx = atomicAdd(ray_counter, 1);
-
-	ray_indices_out[ray_idx] = i;
-	rays_out_unnormalized[ray_idx] = ray_unnormalized;
-	numsteps_out[ray_idx * 2 + 0] = write_occupied_samples(
-		ray_unnormalized.o, ray_d_normalized, tminmax, aabb, density_grid, max_mip, numsteps, dt, random_val(rng), numsteps + n_extra, extra_dims, coords_out
+	sample_occupied_ray(
+		batch, i, ray_unnormalized, ray_d_normalized, tminmax, aabb, density_grid, max_mip,
+		n_samples_per_ray, n_importance, train_envmap || use_background, random_val(rng), extra_dims,
+		max_samples, max_level_rand_training ? max_level_ptr : nullptr, max_level
 	);
-	numsteps_out[ray_idx * 2 + 1] = base;
-
-	if (max_level_rand_training) {
-		max_level_ptr += base;
-		for (uint32_t k = 0; k < numsteps + n_extra; ++k) {
-			max_level_ptr[k] = max_level;
-		}
-	}
 }
 
 
@@ -889,6 +909,11 @@ __global__ void importance_sample_nerf(
 	const uint32_t* __restrict__ numsteps_in,
 	const network_precision_t* __restrict__ sdf_in,
 	const network_precision_t* __restrict__ anisotropy_in,
+	const network_precision_t* __restrict__ sdf_round1,
+	const network_precision_t* __restrict__ anisotropy_round1,
+	uint32_t* __restrict__ round1_ray_slot,
+	uint32_t* __restrict__ round1_ray_counter,
+	vec3* __restrict__ round1_pos_out,
 	PitchedPtr<NerfCoordinate> coords,
 	uint32_t n_importance,
 	uint32_t round,
@@ -912,6 +937,14 @@ __global__ void importance_sample_nerf(
 	const uint32_t ia_end = base + numsteps;
 	const uint32_t ib_beg = ia_end;
 	const uint32_t ib_end = ib_beg + round * n_importance;
+	const uint32_t r1_base = (round == 1 && sdf_round1) ? round1_ray_slot[i] * n_importance : 0u;
+
+	auto get_sdf = [&](uint32_t idx) -> float {
+		return (sdf_round1 && idx >= ib_beg) ? (float)sdf_round1[r1_base + (idx - ib_beg)] : (float)sdf_in[idx];
+	};
+	auto get_aniso = [&](uint32_t idx) -> float {
+		return (anisotropy_round1 && idx >= ib_beg) ? (float)anisotropy_round1[r1_base + (idx - ib_beg)] : (float)anisotropy_in[idx];
+	};
 
 	// Sharp enough to resolve the crossing, loose enough not to miss it on a coarse ray; halved for the narrower Gaussian.
 	const float dt0 = unwarp_dt(coords(base)->dt);
@@ -929,16 +962,17 @@ __global__ void importance_sample_nerf(
 			const uint32_t cur = next_by_t(ia, ia_end, ib, ib_end, coords, aabb, o, d);
 			const float t_cur = sample_t(coords(cur), aabb, o, d);
 			const float dt = fminf(unwarp_dt(coords(prev)->dt), t_cur - t_prev);
-			const float cos_val = clamp(((float)sdf_in[cur] - (float)sdf_in[prev]) / fmaxf(dt, 1e-6f), -1e3f, 1e3f);
-			const float an = anisotropy(0.5f * ((float)anisotropy_in[prev] + (float)anisotropy_in[cur]));
-			const float a = neus_alpha(0.5f * ((float)sdf_in[prev] + (float)sdf_in[cur]), cos_val, 1.0f, an, dt, inv_s, 1.0f, projected_area, noise).alpha;
+			const float s_prev = get_sdf(prev), s_cur = get_sdf(cur);
+			const float cos_val = clamp((s_cur - s_prev) / fmaxf(dt, 1e-6f), -1e3f, 1e3f);
+			const float an = anisotropy(0.5f * (get_aniso(prev) + get_aniso(cur)));
+			const float a = neus_alpha(0.5f * (s_prev + s_cur), cos_val, 1.0f, an, dt, inv_s, 1.0f, projected_area, noise).alpha;
 			sum += a * T;
 			T *= 1.0f - a;
 			prev = cur;
 			t_prev = t_cur;
 		}
 		// No next sample to estimate a slope from; 0 is the neutral (non-decreasing) default.
-		sum += neus_alpha((float)sdf_in[prev], 0.0f, 1.0f, anisotropy(anisotropy_in[prev]), unwarp_dt(coords(prev)->dt), inv_s, 1.0f, projected_area, noise).alpha * T;
+		sum += neus_alpha(get_sdf(prev), 0.0f, 1.0f, anisotropy(get_aniso(prev)), unwarp_dt(coords(prev)->dt), inv_s, 1.0f, projected_area, noise).alpha * T;
 	}
 
 	const float inv_sum = 1.0f / fmaxf(sum, 1e-6f);
@@ -959,9 +993,10 @@ __global__ void importance_sample_nerf(
 				dt = fminf(unwarp_dt(coords(prev)->dt), t_cur - t_prev);
 
 				const NerfCoordinate* c = coords(prev);
-				const float cos_val = clamp(((float)sdf_in[cur] - (float)sdf_in[prev]) / fmaxf(dt, 1e-6f), -1e3f, 1e3f);
-				const float an = anisotropy(0.5f * ((float)anisotropy_in[prev] + (float)anisotropy_in[cur]));
-				const float a = neus_alpha(0.5f * ((float)sdf_in[prev] + (float)sdf_in[cur]), cos_val, 1.0f, an, dt, inv_s, 1.0f, projected_area, noise).alpha;
+				const float s_prev = get_sdf(prev), s_cur = get_sdf(cur);
+				const float cos_val = clamp((s_cur - s_prev) / fmaxf(dt, 1e-6f), -1e3f, 1e3f);
+				const float an = anisotropy(0.5f * (get_aniso(prev) + get_aniso(cur)));
+				const float a = neus_alpha(0.5f * (s_prev + s_cur), cos_val, 1.0f, an, dt, inv_s, 1.0f, projected_area, noise).alpha;
 				const float w = a * T * inv_sum;
 				T *= 1.0f - a;
 				emit_importance_samples(coords, out, k, n_importance, cdf, w, o, d, t_prev, dt, c, aabb);
@@ -973,7 +1008,7 @@ __global__ void importance_sample_nerf(
 				dt = unwarp_dt(coords(prev)->dt);
 				const NerfCoordinate* c = coords(prev);
 				// No next sample to estimate a slope from; 0 is the neutral (non-decreasing) default.
-				const float a = neus_alpha((float)sdf_in[prev], 0.0f, 1.0f, anisotropy(anisotropy_in[prev]), dt, inv_s, 1.0f, projected_area, noise).alpha;
+				const float a = neus_alpha(get_sdf(prev), 0.0f, 1.0f, anisotropy(get_aniso(prev)), dt, inv_s, 1.0f, projected_area, noise).alpha;
 				emit_importance_samples(coords, out, k, n_importance, cdf, a * T * inv_sum, o, d, t_prev, dt, c, aabb);
 				// A clamped weight sum can leave the tail of the CDF unreached; park the rest at
 				// the far end of the last bin, where the merge collapses them to zero-length dt.
@@ -985,6 +1020,15 @@ __global__ void importance_sample_nerf(
 				}
 				done = true;
 			}
+		}
+	}
+
+	if (round == 0 && round1_pos_out) {
+		const uint32_t slot = atomicAdd(round1_ray_counter, 1);
+		round1_ray_slot[i] = slot;
+		vec3* dst = round1_pos_out + (size_t)slot * n_importance;
+		for (uint32_t j = 0; j < n_importance; ++j) {
+			dst[j] = coords(out + j)->pos.p;
 		}
 	}
 }
@@ -1054,6 +1098,79 @@ __global__ void merge_importance_samples_nerf(
 	}
 }
 
+static void infer_nerf_samples(
+	cudaStream_t stream,
+	NerfNetwork<network_precision_t>& network,
+	const BoundingBox& aabb,
+	const NerfRayBatch& batch,
+	uint32_t n_rays,
+	uint32_t n_importance,
+	EProjectedArea projected_area,
+	ENoise noise,
+	const GPUMatrix<float>& coords,
+	GPUMatrix<network_precision_t>& output,
+	bool use_inference_params,
+	bool max_level_rand_training = false
+) {
+	// Keep the same weight layout through both importance rounds and foreground inference.
+	ScopeGuard density_jit_guard;
+	if (network.can_jit_density()) {
+		network.density_model()->set_jit_fusion(true);
+		density_jit_guard = network.density_model()->jit_guard(stream, use_inference_params);
+	}
+
+	if (n_importance > 0) {
+		const uint32_t n_samples = coords.n();
+		const uint32_t sdf_width = network.padded_density_output_width();
+		// Each eligible ray reserved at least two coarse samples plus both importance rounds.
+		const uint32_t max_rays = std::min(n_rays, n_samples / (2 + 2 * n_importance));
+		const uint32_t packed_size = next_multiple(max_rays * n_importance, BATCH_SIZE_GRANULARITY);
+		// Random grid levels are indexed by the original sample slots.
+		const bool pack = packed_size > 0 && packed_size < n_samples && !max_level_rand_training;
+		const uint32_t n_packed = pack ? packed_size : 0;
+
+		GPUMemoryArena::Allocation alloc;
+		auto scratch = allocate_workspace_and_distribute<network_precision_t, float, vec3, network_precision_t, uint32_t, uint32_t>(
+			stream, &alloc, n_samples * sdf_width, 2 * n_importance * n_rays * coords.m(),
+			n_packed, n_packed * sdf_width, pack ? n_rays : 0u, pack ? 1u : 0u
+		);
+		auto* sdf = std::get<0>(scratch);
+		PitchedPtr<NerfCoordinate> merge_coords((NerfCoordinate*)std::get<1>(scratch), 1, 0, network.n_extra_dims() * sizeof(float));
+		auto* packed_pos = pack ? std::get<2>(scratch) : nullptr;
+		auto* packed_sdf = pack ? std::get<3>(scratch) : nullptr;
+		auto* ray_slot = pack ? std::get<4>(scratch) : nullptr;
+		auto* packed_counter = pack ? std::get<5>(scratch) : nullptr;
+		if (pack) {
+			CUDA_CHECK_THROW(cudaMemsetAsync(packed_counter, 0, sizeof(uint32_t), stream));
+			CUDA_CHECK_THROW(cudaMemsetAsync(packed_pos, 0, n_packed * sizeof(vec3), stream));
+		}
+
+		for (uint32_t round = 0; round < 2; ++round) {
+			const bool reuse_coarse = round == 1 && pack;
+			if (reuse_coarse) {
+				GPUMatrix<float> input((float*)packed_pos, 3, n_packed);
+				GPUMatrix<network_precision_t, RM> values(packed_sdf, sdf_width, n_packed);
+				network.density(stream, input, values, use_inference_params);
+			} else {
+				GPUMatrix<network_precision_t, RM> values(sdf, sdf_width, n_samples);
+				network.density(stream, coords, values, use_inference_params);
+			}
+			linear_kernel(
+				importance_sample_nerf, 0, stream, n_rays, aabb, batch.ray_counter, batch.rays, batch.numsteps,
+				sdf, sdf + ANISOTROPY_CHANNEL * n_samples,
+				reuse_coarse ? packed_sdf : nullptr, reuse_coarse ? packed_sdf + ANISOTROPY_CHANNEL * n_packed : nullptr,
+				ray_slot, packed_counter, round == 0 ? packed_pos : nullptr, batch.coords, n_importance, round, projected_area, noise
+			);
+		}
+		linear_kernel(
+			merge_importance_samples_nerf, 0, stream, n_rays, aabb, batch.ray_counter, batch.rays, batch.numsteps,
+			batch.coords, merge_coords, n_importance
+		);
+	}
+
+	network.inference_mixed_precision(stream, coords, output, use_inference_params);
+}
+
 __global__ void generate_render_samples_nerf(
 	const uint32_t n_rays,
 	BoundingBox aabb,
@@ -1062,12 +1179,7 @@ __global__ void generate_render_samples_nerf(
 	uint32_t sample_index,
 	const NerfPayload* __restrict__ payloads,
 	const uint32_t* __restrict__ alive_indices,
-	uint32_t* __restrict__ ray_counter,
-	uint32_t* __restrict__ numsteps_counter,
-	uint32_t* __restrict__ ray_indices_out,
-	Ray* __restrict__ rays_out,
-	uint32_t* __restrict__ numsteps_out,
-	PitchedPtr<NerfCoordinate> coords_out,
+	NerfRayBatch batch,
 	const uint8_t* __restrict__ density_grid,
 	uint32_t max_mip,
 	uint32_t n_samples_per_ray,
@@ -1088,21 +1200,10 @@ __global__ void generate_render_samples_nerf(
 	const vec2 t_render = render_aabb.ray_intersect(render_aabb_to_local * o, render_aabb_to_local * d);
 	const vec2 tminmax = {fmaxf(fmaxf(t_train.x, t_render.x), 0.0f), fminf(t_train.y, t_render.y)};
 
-	float dt;
-	const uint32_t numsteps = occupied_numsteps(o, d, tminmax, aabb, density_grid, max_mip, n_samples_per_ray, dt);
-	if (numsteps < 2 && !keep_short_rays) {
-		return;
-	}
-	const uint32_t n_extra = numsteps < 2 ? 0 : 2 * n_importance;
-	const uint32_t base = atomicAdd(numsteps_counter, numsteps + n_extra);
-	const uint32_t ray_idx = atomicAdd(ray_counter, 1);
-	ray_indices_out[ray_idx] = payload_idx;
-	rays_out[ray_idx] = {o, d};
-	coords_out += base;
-	numsteps_out[ray_idx * 2 + 0] = write_occupied_samples(
-		o, d, tminmax, aabb, density_grid, max_mip, numsteps, dt, ld_random_val(sample_index, payload.idx * 786433), numsteps + n_extra, extra_dims, coords_out
+	sample_occupied_ray(
+		batch, payload_idx, {o, d}, d, tminmax, aabb, density_grid, max_mip,
+		n_samples_per_ray, n_importance, keep_short_rays, ld_random_val(sample_index, payload.idx * 786433), extra_dims
 	);
-	numsteps_out[ray_idx * 2 + 1] = base;
 }
 
 __global__ void compact_alive_rays_nerf(const uint32_t n_rays, const NerfPayload* __restrict__ payloads, uint32_t* __restrict__ counter, uint32_t* __restrict__ indices_out) {
@@ -1677,6 +1778,523 @@ __global__ void compute_loss_kernel_train_nerf(
 }
 
 
+struct BgRayFgState {
+	vec3 rgb_ray;
+	vec3 rgbtarget;
+	vec3 hitpoint;
+	vec2 uv;
+	float depth_ray;
+	float T_fg;
+	float img_pdf;
+	float uv_pdf;
+	float max_level;
+	uint32_t orig_base;
+	uint32_t img;
+	uint8_t emit_bg_grad;
+};
+
+__global__ void generate_active_background_samples_nerf(
+	const uint32_t n_threads,
+	const uint32_t chunk_rays,
+	const uint32_t chunk_samples,
+	const uint32_t n_rays,
+	const uint32_t* __restrict__ bg_active_rays,
+	const Ray* __restrict__ rays_in_unnormalized,
+	default_rng_t rng,
+	const uint32_t n_samples_bg,
+	BoundingBox aabb,
+	const uint32_t n_rays_total,
+	const uint32_t n_training_images,
+	const uint32_t* __restrict__ ray_indices_in,
+	const float* __restrict__ cdf_img,
+	const float* __restrict__ extra_dims_gpu,
+	uint32_t n_extra_dims,
+	float* __restrict__ bg_coords_out,
+	float* __restrict__ bg_dt_out
+) {
+	const uint32_t k = threadIdx.x + blockIdx.x * blockDim.x;
+	if (k >= n_threads) return;
+	const uint32_t stride = BACKGROUND_INPUT_DIMS + n_extra_dims;
+	if (k < chunk_rays) {
+		const uint32_t i = bg_active_rays[k];
+		const vec3 o = rays_in_unnormalized[i].o;
+		const vec3 d = normalize(rays_in_unnormalized[i].d);
+		rng.advance((size_t)(i + n_rays) * N_MAX_RANDOM_SAMPLES_PER_RAY());
+		const float u = random_val(rng);
+		const uint32_t img = image_idx(ray_indices_in[i], n_rays, n_rays_total, n_training_images, cdf_img);
+		background_samples(o, d, aabb, u, n_samples_bg, extra_dims_gpu + img * n_extra_dims, n_extra_dims,
+			bg_coords_out + (size_t)k * n_samples_bg * stride, bg_dt_out + (size_t)k * n_samples_bg);
+	} else if (k == chunk_rays) {
+		const uint32_t used = chunk_rays * n_samples_bg;
+		for (uint32_t s = used; s < chunk_samples; ++s) {
+			bg_dt_out[s] = 0.0f;
+			float* dst = bg_coords_out + (size_t)s * stride;
+			for (uint32_t d = 0; d < stride; ++d) dst[d] = 0.0f;
+		}
+	}
+}
+
+__global__ void foreground_prepass_bg_train_nerf(
+	const uint32_t n_rays,
+	BoundingBox aabb,
+	const uint32_t n_rays_total,
+	default_rng_t rng,
+	const uint32_t max_samples_compacted,
+	const uint32_t* __restrict__ rays_counter,
+	int padded_output_width,
+	vec3 background_color,
+	EColorSpace color_space,
+	bool train_in_linear_colors,
+	const uint32_t n_training_images,
+	const TrainingImageMetadata* __restrict__ metadata,
+	const network_precision_t* network_output,
+	uint32_t* __restrict__ numsteps_counter,
+	const uint32_t* __restrict__ ray_indices_in,
+	const Ray* __restrict__ rays_in_unnormalized,
+	uint32_t* __restrict__ numsteps_in,
+	PitchedPtr<const NerfCoordinate> coords_in,
+	bool max_level_rand_training,
+	ENerfActivation rgb_activation,
+	bool snap_to_pixel_centers,
+	const float* __restrict__ cdf_x_cond_y,
+	const float* __restrict__ cdf_y,
+	const float* __restrict__ cdf_img,
+	const ivec2 error_map_cdf_res,
+	const vec3* __restrict__ exposure,
+	float rgb_blur_radius,
+	float inv_s,
+	float cos_anneal_ratio,
+	EProjectedArea projected_area,
+	ENoise noise,
+	BgRayFgState* __restrict__ fg_state_out,
+	uint32_t* __restrict__ bg_active_rays_out,
+	uint32_t* __restrict__ bg_active_counter
+) {
+	const uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
+	if (i >= *rays_counter) {
+		return;
+	}
+
+	const uint32_t numsteps = numsteps_in[i * 2 + 0];
+	const uint32_t base = numsteps_in[i * 2 + 1];
+
+	coords_in += base;
+	network_output += (size_t)base * padded_output_width;
+
+	float T = 1.f;
+	const float EPSILON = 1e-4f;
+	vec3 rgb_ray = vec3(0.0f);
+	vec3 hitpoint = vec3(0.0f);
+	float depth_ray = 0.f;
+	uint32_t compacted_numsteps = 0;
+	const vec3 ray_o = rays_in_unnormalized[i].o;
+	for (; compacted_numsteps < numsteps; ++compacted_numsteps) {
+		if (T < EPSILON) {
+			break;
+		}
+		const tvec<network_precision_t, 4> local_network_output = *(const tvec<network_precision_t, 4>*)network_output;
+		const vec3 rgb = network_to_rgb_vec(local_network_output, rgb_activation);
+		const vec3 pos = unwarp_position(coords_in.ptr->pos.p, aabb);
+		const float dt = unwarp_dt(coords_in.ptr->dt);
+		const float cur_depth = distance(pos, ray_o);
+
+		const vec3 grad = {(float)network_output[4], (float)network_output[5], (float)network_output[6]};
+		const vec3 dir = normalize(unwarp_direction(coords_in.ptr->dir.d));
+		const float alpha = neus_alpha(float(local_network_output[3]), dot(dir, grad), length(grad), anisotropy(network_output[ANISOTROPY_ROW]), dt, inv_s, cos_anneal_ratio, projected_area, noise).alpha;
+		const float weight = alpha * T;
+		rgb_ray += weight * rgb;
+		hitpoint += weight * pos;
+		depth_ray += weight * cur_depth;
+		T *= (1.f - alpha);
+
+		network_output += padded_output_width;
+		coords_in += 1;
+	}
+	const float opacity = 1.0f - T;
+	if (opacity > 0.0f) hitpoint /= opacity;
+
+	const uint32_t ray_idx = ray_indices_in[i];
+	rng.advance(ray_idx * N_MAX_RANDOM_SAMPLES_PER_RAY());
+
+	float img_pdf = 1.0f;
+	const uint32_t img = image_idx(ray_idx, n_rays, n_rays_total, n_training_images, cdf_img, &img_pdf);
+	const ivec2 resolution = metadata[img].resolution;
+
+	float uv_pdf = 1.0f;
+	const vec2 uv = nerf_random_image_pos_training(rng, resolution, snap_to_pixel_centers, cdf_x_cond_y, cdf_y, error_map_cdf_res, img, &uv_pdf);
+	const float max_level = max_level_rand_training ? (random_val(rng) * 2.0f) : 1.0f;
+
+	background_color = srgb_to_linear(background_color);
+	const vec3 exposure_scale = exp(0.6931471805599453f * exposure[img]);
+	const vec4 texsamp = read_rgba_window(uv, metadata[img], true, rgb_blur_radius);
+
+	vec3 rgbtarget;
+	if (train_in_linear_colors || color_space == EColorSpace::Linear) {
+		rgbtarget = exposure_scale * texsamp.rgb() + (1.0f - texsamp.a) * background_color;
+		if (!train_in_linear_colors) {
+			rgbtarget = linear_to_srgb(rgbtarget);
+			background_color = linear_to_srgb(background_color);
+		}
+	} else if (color_space == EColorSpace::SRGB) {
+		background_color = linear_to_srgb(background_color);
+		if (texsamp.a > 0) {
+			rgbtarget = linear_to_srgb(exposure_scale * texsamp.rgb() / texsamp.a) * texsamp.a + (1.0f - texsamp.a) * background_color;
+		} else {
+			rgbtarget = background_color;
+		}
+	}
+
+	const uint32_t orig_compacted = compacted_numsteps;
+	const uint32_t compacted_base = atomicAdd(numsteps_counter, compacted_numsteps);
+	compacted_numsteps = min(max_samples_compacted - min(max_samples_compacted, compacted_base), compacted_numsteps);
+	numsteps_in[i * 2 + 0] = compacted_numsteps;
+	numsteps_in[i * 2 + 1] = compacted_base;
+
+	const bool reaches_bg = (orig_compacted == numsteps);
+	const bool needs_bg_eval = reaches_bg && (T >= EPSILON);
+	if (reaches_bg && !needs_bg_eval) {
+		rgb_ray += T * background_color;
+	}
+
+	BgRayFgState st;
+	st.rgb_ray = rgb_ray;
+	st.rgbtarget = rgbtarget;
+	st.hitpoint = hitpoint;
+	st.uv = uv;
+	st.depth_ray = depth_ray;
+	st.T_fg = T;
+	st.img_pdf = img_pdf;
+	st.uv_pdf = uv_pdf;
+	st.max_level = max_level;
+	st.orig_base = base;
+	st.img = img;
+	st.emit_bg_grad = (compacted_numsteps == numsteps) ? 1 : 0;
+	fg_state_out[i] = st;
+
+	if (needs_bg_eval) {
+		const uint32_t slot = atomicAdd(bg_active_counter, 1);
+		bg_active_rays_out[slot] = i;
+	}
+}
+
+__global__ void compute_bg_loss_chunk_kernel(
+	const uint32_t n_threads,
+	const uint32_t chunk_rays,
+	const uint32_t chunk_samples,
+	const uint32_t n_rays,
+	const uint32_t n_samples_bg,
+	const int bg_padded_output_width,
+	float loss_scale,
+	vec3 background_color,
+	EColorSpace color_space,
+	bool train_in_linear_colors,
+	ELossType loss_type,
+	ENerfActivation bg_rgb_activation,
+	ENerfActivation bg_density_activation,
+	const uint32_t* __restrict__ bg_active_rays,
+	BgRayFgState* __restrict__ fg_state,
+	const float* __restrict__ bg_dt,
+	const network_precision_t* __restrict__ bg_network_output,
+	network_precision_t* __restrict__ bg_dloss_doutput
+) {
+	const uint32_t k = threadIdx.x + blockIdx.x * blockDim.x;
+	if (k >= n_threads) {
+		return;
+	}
+	if (k == chunk_rays) {
+		const uint32_t used = chunk_rays * n_samples_bg;
+		for (uint32_t s = used; s < chunk_samples; ++s) {
+			network_precision_t* dst = bg_dloss_doutput + (size_t)s * bg_padded_output_width;
+			*(tvec<network_precision_t, 4>*)dst = tvec<network_precision_t, 4>((network_precision_t)0.0f);
+		}
+		return;
+	}
+
+	const uint32_t i = bg_active_rays[k];
+	BgRayFgState st = fg_state[i];
+
+	background_color = srgb_to_linear(background_color);
+	if (!train_in_linear_colors) {
+		background_color = linear_to_srgb(background_color);
+	}
+
+	const float EPSILON = 1e-4f;
+	const network_precision_t* bg_out = bg_network_output + (size_t)k * n_samples_bg * bg_padded_output_width;
+	network_precision_t* bg_dL = bg_dloss_doutput + (size_t)k * n_samples_bg * bg_padded_output_width;
+	const float* bg_dt_ray = bg_dt + (size_t)k * n_samples_bg;
+
+	vec3 rgb_ray = st.rgb_ray;
+	float T = st.T_fg;
+	for (uint32_t j = 0; j < n_samples_bg && T >= EPSILON; ++j) {
+		const tvec<network_precision_t, 4> bg_val = *(const tvec<network_precision_t, 4>*)(bg_out + (size_t)j * bg_padded_output_width);
+		const float density = network_to_density(float(bg_val[3]), bg_density_activation);
+		const float alpha = 1.0f - __expf(-density * bg_dt_ray[j]);
+		rgb_ray += alpha * T * network_to_rgb_vec(bg_val, bg_rgb_activation);
+		T *= (1.0f - alpha);
+	}
+	rgb_ray += T * background_color;
+	fg_state[i].rgb_ray = rgb_ray;
+
+	const tvec<network_precision_t, 4> zero4((network_precision_t)0.0f);
+	if (!st.emit_bg_grad) {
+		for (uint32_t j = 0; j < n_samples_bg; ++j) {
+			*(tvec<network_precision_t, 4>*)(bg_dL + (size_t)j * bg_padded_output_width) = zero4;
+		}
+		return;
+	}
+
+	const LossAndGradient lg = loss_and_gradient(st.rgbtarget, rgb_ray, loss_type);
+	loss_scale /= n_rays;
+
+	vec3 rgb_ray2 = st.rgb_ray;
+	T = st.T_fg;
+	uint32_t j = 0;
+	for (; j < n_samples_bg && T >= EPSILON; ++j) {
+		const tvec<network_precision_t, 4> bg_val = *(const tvec<network_precision_t, 4>*)(bg_out + (size_t)j * bg_padded_output_width);
+		const vec3 rgb = network_to_rgb_vec(bg_val, bg_rgb_activation);
+		const float raw_density = float(bg_val[3]);
+		const float dt = bg_dt_ray[j];
+		const float alpha = 1.0f - __expf(-network_to_density(raw_density, bg_density_activation) * dt);
+		const float weight = alpha * T;
+		const float T_before = T;
+		rgb_ray2 += weight * rgb;
+		T *= (1.0f - alpha);
+
+		const vec3 suffix = rgb_ray - rgb_ray2;
+		const float one_minus_alpha = fmaxf(1.0f - alpha, 1e-4f);
+		const vec3 dloss_by_drgb = weight * lg.gradient;
+
+		tvec<network_precision_t, 4> local_dL_doutput;
+		local_dL_doutput[0] = loss_scale * dloss_by_drgb.x * network_to_rgb_derivative(float(bg_val[0]), bg_rgb_activation);
+		local_dL_doutput[1] = loss_scale * dloss_by_drgb.y * network_to_rgb_derivative(float(bg_val[1]), bg_rgb_activation);
+		local_dL_doutput[2] = loss_scale * dloss_by_drgb.z * network_to_rgb_derivative(float(bg_val[2]), bg_rgb_activation);
+
+		const float dloss_by_dalpha = dot(lg.gradient, T_before * rgb - suffix / one_minus_alpha);
+		const float dalpha_ddensity = (1.0f - alpha) * dt;
+		local_dL_doutput[3] = loss_scale * dloss_by_dalpha * dalpha_ddensity *
+			network_to_density_derivative(raw_density, bg_density_activation);
+		for (uint32_t c = 0; c < 4; ++c) {
+			if (!isfinite((float)local_dL_doutput[c])) {
+				local_dL_doutput[c] = (network_precision_t)0.0f;
+			}
+		}
+		*(tvec<network_precision_t, 4>*)(bg_dL + (size_t)j * bg_padded_output_width) = local_dL_doutput;
+	}
+	for (; j < n_samples_bg; ++j) {
+		*(tvec<network_precision_t, 4>*)(bg_dL + (size_t)j * bg_padded_output_width) = zero4;
+	}
+}
+
+__global__ void compute_fg_loss_after_bg_train_nerf(
+	const uint32_t n_rays,
+	BoundingBox aabb,
+	const uint32_t* __restrict__ rays_counter,
+	float loss_scale,
+	int padded_output_width,
+	bool train_in_linear_colors,
+	const TrainingImageMetadata* __restrict__ metadata,
+	const network_precision_t* network_output,
+	const Ray* __restrict__ rays_in_unnormalized,
+	const uint32_t* __restrict__ numsteps_in,
+	const BgRayFgState* __restrict__ fg_state_in,
+	PitchedPtr<const NerfCoordinate> coords_in,
+	PitchedPtr<NerfCoordinate> coords_out,
+	network_precision_t* dloss_doutput,
+	ELossType loss_type,
+	ELossType depth_loss_type,
+	float* __restrict__ loss_output,
+	bool max_level_rand_training,
+	float* __restrict__ max_level_compacted_ptr,
+	ENerfActivation rgb_activation,
+	float* __restrict__ error_map,
+	const ivec2 error_map_res,
+	const float* __restrict__ sharpness_data,
+	ivec2 sharpness_resolution,
+	float* __restrict__ sharpness_grid,
+	uint32_t max_mip,
+	const vec3* __restrict__ exposure,
+	vec3* __restrict__ exposure_gradient,
+	float depth_supervision_lambda,
+	float inv_s,
+	float cos_anneal_ratio,
+	EProjectedArea projected_area,
+	ENoise noise,
+	float eikonal_weight,
+	float curvature_weight,
+	float fd_offset,
+	float* __restrict__ variance_gradient
+) {
+	const uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
+	if (i >= *rays_counter) {
+		return;
+	}
+
+	const BgRayFgState st = fg_state_in[i];
+	const uint32_t compacted_numsteps = numsteps_in[i * 2 + 0];
+	const uint32_t compacted_base = numsteps_in[i * 2 + 1];
+	const float opacity = 1.0f - st.T_fg;
+	const uint32_t img = st.img;
+	const ivec2 resolution = metadata[img].resolution;
+
+	LossAndGradient lg = loss_and_gradient(st.rgbtarget, st.rgb_ray, loss_type);
+	lg.loss /= st.img_pdf * st.uv_pdf;
+
+	const ivec2 depth_res = metadata[img].depth_resolution.x > 0 ? metadata[img].depth_resolution : resolution;
+	const float target_depth = length(rays_in_unnormalized[i].d) *
+		((depth_supervision_lambda > 0.0f && metadata[img].depth) ? read_depth(st.uv, depth_res, metadata[img].depth) : -1.0f);
+	const float depth_loss_gradient = target_depth > 0.0f && opacity > 0.01f ?
+		depth_supervision_lambda * loss_and_gradient(vec3(target_depth), vec3(st.depth_ray / opacity), depth_loss_type).gradient.x : 0.0f;
+
+	float mean_loss = mean(lg.loss);
+	if (loss_output) {
+		loss_output[i] = mean_loss / (float)n_rays;
+	}
+
+	if (error_map) {
+		const vec2 pos = clamp(st.uv * vec2(error_map_res) - 0.5f, 0.0f, vec2(error_map_res) - (1.0f + 1e-4f));
+		const ivec2 pos_int = pos;
+		const vec2 weight = pos - vec2(pos_int);
+		const ivec2 idx = clamp(pos_int, 0, resolution - 2);
+
+		auto deposit_val = [&](int x, int y, float val) {
+			atomicAdd(&error_map[img * product(error_map_res) + y * error_map_res.x + x], val);
+		};
+
+		if (sharpness_data && aabb.contains(st.hitpoint)) {
+			const ivec2 sharpness_pos = clamp(ivec2(st.uv * vec2(sharpness_resolution)), 0, sharpness_resolution - 1);
+			const float sharp = sharpness_data[img * product(sharpness_resolution) + sharpness_pos.y * sharpness_resolution.x + sharpness_pos.x] + 1e-6f;
+			float grid_sharp = __uint_as_float(
+				atomicMax((uint32_t*)&cascaded_grid_at(st.hitpoint, sharpness_grid, mip_from_pos(st.hitpoint, max_mip)), __float_as_uint(sharp))
+			);
+			grid_sharp = fmaxf(sharp, grid_sharp);
+			mean_loss *= fmaxf(sharp / grid_sharp, 0.01f);
+		}
+
+		deposit_val(idx.x, idx.y, (1 - weight.x) * (1 - weight.y) * mean_loss);
+		deposit_val(idx.x + 1, idx.y, weight.x * (1 - weight.y) * mean_loss);
+		deposit_val(idx.x, idx.y + 1, (1 - weight.x) * weight.y * mean_loss);
+		deposit_val(idx.x + 1, idx.y + 1, weight.x * weight.y * mean_loss);
+	}
+
+	loss_scale /= n_rays;
+	const float output_l2_reg = rgb_activation == ENerfActivation::Exponential ? 1e-4f : 0.0f;
+
+	coords_in += st.orig_base;
+	network_output += (size_t)st.orig_base * padded_output_width;
+	max_level_compacted_ptr += compacted_base;
+	coords_out += compacted_base;
+	dloss_doutput += (size_t)compacted_base * padded_output_width;
+
+	vec3 rgb_ray2 = {0.f, 0.f, 0.f};
+	float depth_ray2 = 0.f;
+	float eikonal_loss = 0.f;
+	float curvature_loss = 0.f;
+	float dloss_by_dvariance = 0.f;
+	float T = 1.f;
+	const vec3 ray_o = rays_in_unnormalized[i].o;
+	for (uint32_t j = 0; j < compacted_numsteps; ++j) {
+		if (max_level_rand_training) {
+			max_level_compacted_ptr[j] = st.max_level;
+		}
+		NerfCoordinate* coord_out = coords_out(j);
+		const NerfCoordinate* coord_in = coords_in(j);
+		coord_out->copy(*coord_in, coords_out.stride_in_bytes);
+
+		const vec3 pos = unwarp_position(coord_in->pos.p, aabb);
+		const float depth = distance(pos, ray_o);
+		const float dt = unwarp_dt(coord_in->dt);
+		const tvec<network_precision_t, 4> local_network_output = *(const tvec<network_precision_t, 4>*)network_output;
+		const vec3 rgb = network_to_rgb_vec(local_network_output, rgb_activation);
+		const vec3 grad = {(float)network_output[4], (float)network_output[5], (float)network_output[6]};
+		const vec3 dir = normalize(unwarp_direction(coord_in->dir.d));
+
+		const float sdf = float(local_network_output[3]);
+		const float grad_len = length(grad);
+		const float a = anisotropy(network_output[ANISOTROPY_ROW]);
+		const NeusAlpha na = neus_alpha(sdf, dot(dir, grad), grad_len, a, dt, inv_s, cos_anneal_ratio, projected_area, noise);
+		const float alpha = na.alpha;
+		const float weight = alpha * T;
+		const float T_before = T;
+		rgb_ray2 += weight * rgb;
+		depth_ray2 += weight * depth;
+		T *= (1.f - alpha);
+
+		const vec3 suffix = st.rgb_ray - rgb_ray2;
+		const float one_minus_alpha = fmaxf(1.0f - alpha, 1e-4f);
+		const vec3 dloss_by_drgb = weight * lg.gradient;
+
+		tvec<network_precision_t, 4> local_dL_doutput;
+		local_dL_doutput[0] = loss_scale *
+			(dloss_by_drgb.x * network_to_rgb_derivative(local_network_output[0], rgb_activation) +
+			 fmaxf(0.0f, output_l2_reg * (float)local_network_output[0]));
+		local_dL_doutput[1] = loss_scale *
+			(dloss_by_drgb.y * network_to_rgb_derivative(local_network_output[1], rgb_activation) +
+			 fmaxf(0.0f, output_l2_reg * (float)local_network_output[1]));
+		local_dL_doutput[2] = loss_scale *
+			(dloss_by_drgb.z * network_to_rgb_derivative(local_network_output[2], rgb_activation) +
+			 fmaxf(0.0f, output_l2_reg * (float)local_network_output[2]));
+
+		const float depth_supervision = depth_loss_gradient != 0.0f ?
+			depth_loss_gradient * dnormalized_depth_dalpha(T_before, depth, st.depth_ray - depth_ray2, st.depth_ray / opacity, opacity, 1.0f - opacity, one_minus_alpha) : 0.0f;
+		const float dloss_by_dalpha = dot(lg.gradient, T_before * rgb - suffix / one_minus_alpha) + depth_supervision;
+
+		local_dL_doutput[3] = loss_scale * dloss_by_dalpha * na.dalpha_dsdf;
+		dloss_by_dvariance += dloss_by_dalpha * na.dalpha_dinv_s;
+
+		eikonal_loss += (grad_len - 1.0f) * (grad_len - 1.0f);
+		const vec3 deikonal_dgrad = grad_len > 1e-8f ? (2.0f * eikonal_weight * (grad_len - 1.0f) / (grad_len * compacted_numsteps)) * grad : vec3(0.0f);
+		vec3 dloss_by_dgrad = dloss_by_dalpha * na.dalpha_dcos * dir + deikonal_dgrad;
+		if (projected_area != EProjectedArea::Neus && grad_len > 1e-8f) {
+			dloss_by_dgrad += (dloss_by_dalpha * na.dalpha_dgrad_len / grad_len) * grad;
+		}
+
+		*(tvec<network_precision_t, 4>*)dloss_doutput = local_dL_doutput;
+		dloss_doutput[4] = (network_precision_t)(loss_scale * dloss_by_dgrad.x);
+		dloss_doutput[5] = (network_precision_t)(loss_scale * dloss_by_dgrad.y);
+		dloss_doutput[6] = (network_precision_t)(loss_scale * dloss_by_dgrad.z);
+		dloss_doutput[ANISOTROPY_ROW] = (network_precision_t)(loss_scale * dloss_by_dalpha * na.dalpha_da * -a * (1.0f - a));
+
+		const float laplacian = laplacian_from_output((float)network_output[7], fd_offset);
+		const float laplacian_sign = (float)((laplacian > 0.0f) - (laplacian < 0.0f));
+		curvature_loss += fabsf(laplacian);
+		dloss_doutput[7] = (network_precision_t)laplacian_dloss_row(
+			loss_scale * curvature_weight * laplacian_sign / compacted_numsteps, fd_offset
+		);
+
+		for (uint32_t k = 0; k < padded_output_width; ++k) {
+			if (!isfinite((float)dloss_doutput[k])) {
+				dloss_doutput[k] = (network_precision_t)0.0f;
+			}
+		}
+
+		dloss_doutput += padded_output_width;
+		network_output += padded_output_width;
+	}
+
+	if (loss_output) {
+		loss_output[i] += compacted_numsteps ? (eikonal_weight * eikonal_loss + curvature_weight * curvature_loss) / (float)(n_rays * compacted_numsteps) : 0.0f;
+	}
+
+	if (variance_gradient) {
+		const float dvariance = loss_scale * 10.0f * inv_s * dloss_by_dvariance;
+		if (isfinite(dvariance)) {
+			atomicAdd(variance_gradient, dvariance);
+		}
+	}
+
+	if (exposure_gradient) {
+		const vec3 exposure_scale = exp(0.6931471805599453f * exposure[img]);
+		vec3 dloss_by_dgt = -lg.gradient / st.uv_pdf;
+		if (!train_in_linear_colors) {
+			dloss_by_dgt /= srgb_to_linear_derivative(st.rgbtarget);
+		}
+		const vec3 dloss_by_dexposure = loss_scale * dloss_by_dgt * exposure_scale * 0.6931471805599453f;
+		atomicAdd(&exposure_gradient[img].x, dloss_by_dexposure.x);
+		atomicAdd(&exposure_gradient[img].y, dloss_by_dexposure.y);
+		atomicAdd(&exposure_gradient[img].z, dloss_by_dexposure.z);
+	}
+}
+
 __global__ void compute_cam_gradient_train_nerf(
 	const uint32_t n_rays,
 	const uint32_t n_rays_total,
@@ -2134,9 +2752,8 @@ uint32_t Testbed::NerfTracer::trace(
 	const uint32_t extra_stride = network->n_extra_dims() * sizeof(float);
 
 	GPUMemoryArena::Allocation alloc;
-	auto scratch = allocate_workspace_and_distribute<uint32_t, uint32_t, Ray, uint32_t, float, float, network_precision_t, network_precision_t, uint32_t>(
+	auto scratch = allocate_workspace_and_distribute<uint32_t, uint32_t, Ray, uint32_t, float, network_precision_t, uint32_t>(
 		stream, &alloc, std::max(m_n_rays_initialized, 1u), n_rays, n_rays, n_rays * 2, max_samples * floats_per_coord,
-		std::max(2 * n_importance * n_rays * floats_per_coord, 1u), max_samples * network->padded_density_output_width(),
 		max_samples * network->padded_output_width(), 3
 	);
 	uint32_t* alive_indices = std::get<0>(scratch);
@@ -2144,11 +2761,9 @@ uint32_t Testbed::NerfTracer::trace(
 	Ray* rays = std::get<2>(scratch);
 	uint32_t* numsteps = std::get<3>(scratch);
 	float* coords = std::get<4>(scratch);
-	float* coords_importance = std::get<5>(scratch);
-	network_precision_t* sdf_out = std::get<6>(scratch);
-	network_precision_t* mlp_out = std::get<7>(scratch);
-	uint32_t* counters = std::get<8>(scratch);
-	PitchedPtr<NerfCoordinate> coords_ptr((NerfCoordinate*)coords, 1, 0, extra_stride);
+	network_precision_t* mlp_out = std::get<5>(scratch);
+	uint32_t* counters = std::get<6>(scratch);
+	const NerfRayBatch batch{counters, counters + 1, ray_indices, rays, numsteps, {(NerfCoordinate*)coords, 1, 0, extra_stride}};
 
 	CUDA_CHECK_THROW(cudaMemsetAsync(counters + 2, 0, sizeof(uint32_t), stream));
 	linear_kernel(compact_alive_rays_nerf, 0, stream, m_n_rays_initialized, m_rays_init.payload, counters + 2, alive_indices);
@@ -2160,7 +2775,7 @@ uint32_t Testbed::NerfTracer::trace(
 		CUDA_CHECK_THROW(cudaMemsetAsync(counters, 0, 2 * sizeof(uint32_t), stream));
 		linear_kernel(
 			generate_render_samples_nerf, 0, stream, std::min(n_rays, n_alive - offset), aabb, render_aabb, render_aabb_to_local, sample_index,
-			m_rays_init.payload, alive_indices + offset, counters, counters + 1, ray_indices, rays, numsteps, coords_ptr, grid, max_mip,
+			m_rays_init.payload, alive_indices + offset, batch, grid, max_mip,
 			n_samples_per_ray, extra_dims_gpu, n_importance, keep_short_rays
 		);
 
@@ -2173,20 +2788,8 @@ uint32_t Testbed::NerfTracer::trace(
 		n_samples = next_multiple(n_samples, BATCH_SIZE_GRANULARITY);
 		GPUMatrix<float> coords_matrix(coords, floats_per_coord, n_samples);
 
-		if (n_importance > 0) {
-			GPUMatrix<network_precision_t, RM> sdf_matrix(sdf_out, network->padded_density_output_width(), n_samples);
-			for (uint32_t round = 0; round < 2; ++round) {
-				network->density(stream, coords_matrix, sdf_matrix);
-				linear_kernel(importance_sample_nerf, 0, stream, n_rays, aabb, counters, rays, numsteps, sdf_out, sdf_out + ANISOTROPY_CHANNEL * n_samples, coords_ptr, n_importance, round, projected_area, noise);
-			}
-			linear_kernel(
-				merge_importance_samples_nerf, 0, stream, n_rays, aabb, counters, rays, numsteps, coords_ptr,
-				PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords_importance, 1, 0, extra_stride), n_importance
-			);
-		}
-
 		GPUMatrix<network_precision_t> rgbsigma_matrix(mlp_out, network->padded_output_width(), n_samples);
-		network->inference_mixed_precision(stream, coords_matrix, rgbsigma_matrix);
+		infer_nerf_samples(stream, *network, aabb, batch, n_rays, n_importance, projected_area, noise, coords_matrix, rgbsigma_matrix, true);
 		if (render_mode == ERenderMode::EncodingVis) {
 			network->visualize_activation(stream, visualized_layer, visualized_dim, coords_matrix, coords_matrix);
 		}
@@ -2869,7 +3472,7 @@ void Testbed::update_density_grid_nerf(
 			GPUMatrix<float> density_grid_position_matrix(
 				(float*)density_grid_positions, sizeof(NerfPosition) / sizeof(float), count
 			);
-			m_nerf_network->density(stream, density_grid_position_matrix, density_matrix, false);
+			m_nerf_network->density(stream, density_grid_position_matrix, density_matrix, false, false);
 
 			linear_kernel(
 				splat_grid_samples_nerf_max_nearest_neighbor,
@@ -2987,20 +3590,16 @@ void Testbed::NerfCounters::prepare_for_training_steps(cudaStream_t stream) {
 	CUDA_CHECK_THROW(cudaMemsetAsync(loss.data(), 0, sizeof(float) * rays_per_batch, stream));
 }
 
-float Testbed::NerfCounters::update_after_training(uint32_t target_batch_size, bool get_loss_scalar, bool use_background, uint32_t n_samples_bg, cudaStream_t stream) {
-	std::vector<uint32_t> counter_cpu(1);
-	std::vector<uint32_t> compacted_counter_cpu(1);
-	numsteps_counter.copy_to_host(counter_cpu);
-	numsteps_counter_compacted.copy_to_host(compacted_counter_cpu);
+float Testbed::NerfCounters::update_after_training(uint32_t target_batch_size, bool get_loss_scalar, bool use_background, uint32_t n_samples_bg, cudaStream_t stream, uint32_t counter_cpu, uint32_t compacted_counter_cpu) {
 	measured_batch_size = 0;
 	measured_batch_size_before_compaction = 0;
 
-	if (counter_cpu[0] == 0 || compacted_counter_cpu[0] == 0) {
+	if (counter_cpu == 0 || compacted_counter_cpu == 0) {
 		return use_background && get_loss_scalar ? reduce_sum(loss.data(), rays_per_batch, stream) : 0.0f;
 	}
 
-	measured_batch_size_before_compaction = counter_cpu[0];
-	measured_batch_size = compacted_counter_cpu[0];
+	measured_batch_size_before_compaction = counter_cpu;
+	measured_batch_size = compacted_counter_cpu;
 
 	float loss_scalar = 0.0;
 	if (get_loss_scalar) {
@@ -3015,27 +3614,32 @@ float Testbed::NerfCounters::update_after_training(uint32_t target_batch_size, b
 	return loss_scalar;
 }
 
+__global__ void warp_positions_in_place_kernel(const uint32_t n_elements, BoundingBox aabb, vec3* __restrict__ positions) {
+	const uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
+	if (i >= n_elements) return;
+	positions[i] = warp_position(positions[i], aabb);
+}
+
 // SIREN eq. 6: keeps empty-space SDF away from zero, where it would otherwise
-// corrupt the occupancy grid.
+// corrupt the occupancy grid. Evaluates directly on density_model's output (row 0 = SDF).
 __global__ void offsurface_loss_kernel(
 	const uint32_t n_elements,
-	const uint32_t padded_output_width,
+	const uint32_t sdf_width,
 	const float loss_scale,
 	const float weight,
-	const network_precision_t* __restrict__ network_output,
-	network_precision_t* __restrict__ dloss_doutput
+	const network_precision_t* __restrict__ sdf_output,
+	network_precision_t* __restrict__ dloss_dsdf
 ) {
 	const uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
 	if (i >= n_elements) return;
 
-	network_precision_t* dst = dloss_doutput + i * padded_output_width;
-	for (uint32_t d = 0; d < padded_output_width; ++d) {
+	network_precision_t* dst = dloss_dsdf + i * sdf_width;
+	const float sdf = (float)sdf_output[i * sdf_width];
+	const float e = __expf(-100.0f * fabsf(sdf));
+	dst[0] = (network_precision_t)(loss_scale * weight * -100.0f * (sdf >= 0.0f ? 1.0f : -1.0f) * e / (float)n_elements);
+	for (uint32_t d = 1; d < sdf_width; ++d) {
 		dst[d] = (network_precision_t)0.0f;
 	}
-
-	const float sdf = (float)network_output[i * padded_output_width + 3];
-	const float e = __expf(-100.0f * fabsf(sdf));
-	dst[3] = (network_precision_t)(loss_scale * weight * -100.0f * (sdf >= 0.0f ? 1.0f : -1.0f) * e / (float)n_elements);
 }
 
 void Testbed::train_offsurface_step(uint32_t n_points, cudaStream_t stream) {
@@ -3045,42 +3649,40 @@ void Testbed::train_offsurface_step(uint32_t n_points, cudaStream_t stream) {
 
 	n_points = next_multiple(n_points, BATCH_SIZE_GRANULARITY);
 
-	const uint32_t floats_per_coord = sizeof(NerfCoordinate) / sizeof(float) + m_nerf_network->n_extra_dims();
-	const uint32_t extra_stride = m_nerf_network->n_extra_dims() * sizeof(float);
-	const uint32_t padded_output_width = m_nerf_network->padded_output_width();
+	// When geometry is frozen (e.g. rgb_stage), off-surface gradients only touch frozen params.
+	if (m_nerf_network->geometry_frozen()) {
+		m_rng.advance(n_points * 3);
+		return;
+	}
 
-	GPUMemory<vec3> positions(n_points);
-	GPUMemory<float> coords(n_points * floats_per_coord);
-	GPUMemory<network_precision_t> mlp_out(n_points * padded_output_width);
-	GPUMemory<network_precision_t> dloss_dmlp_out(n_points * padded_output_width);
+	const auto& density_model = m_nerf_network->density_model();
+	// Keep non-JIT layout so gradients accumulate cleanly into NerfNetwork's non-JIT weight gradients.
+	density_model->set_jit_fusion(false);
+	const uint32_t sdf_width = density_model->padded_output_width();
 
-	generate_random_uniform<float>(stream, m_rng, n_points * 3, (float*)positions.data());
-
-	linear_kernel(
-		generate_nerf_network_inputs_from_positions,
-		0,
-		stream,
-		n_points,
-		m_aabb,
-		positions.data(),
-		PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords.data(), 1, 0, extra_stride),
-		m_nerf.training.extra_dims_gpu.data(),
-		nullptr,
-		false
+	GPUMemoryArena::Allocation alloc;
+	auto scratch = allocate_workspace_and_distribute<vec3, network_precision_t, network_precision_t>(
+		stream, &alloc, n_points, n_points * sdf_width, n_points * sdf_width
 	);
+	vec3* positions = std::get<0>(scratch);
+	network_precision_t* sdf_out = std::get<1>(scratch);
+	network_precision_t* dloss_dsdf = std::get<2>(scratch);
 
-	GPUMatrix<float> coords_matrix((float*)coords.data(), floats_per_coord, n_points);
-	GPUMatrix<network_precision_t> out_matrix(mlp_out.data(), padded_output_width, n_points);
-	GPUMatrix<network_precision_t> dloss_matrix(dloss_dmlp_out.data(), padded_output_width, n_points);
+	generate_random_uniform<float>(stream, m_rng, n_points * 3, (float*)positions);
+	linear_kernel(warp_positions_in_place_kernel, 0, stream, n_points, m_aabb, positions);
 
-	auto ctx = m_nerf_network->forward(stream, coords_matrix, &out_matrix, false, false);
+	GPUMatrix<float> pos_matrix((float*)positions, 3, n_points);
+	GPUMatrix<network_precision_t> out_matrix(sdf_out, sdf_width, n_points);
+	GPUMatrix<network_precision_t> dloss_matrix(dloss_dsdf, sdf_width, n_points);
+
+	auto ctx = density_model->forward(stream, pos_matrix, &out_matrix, false, false);
 
 	linear_kernel(
 		offsurface_loss_kernel, 0, stream,
-		n_points, padded_output_width, LOSS_SCALE(), m_nerf.training.offsurface_weight, mlp_out.data(), dloss_dmlp_out.data()
+		n_points, sdf_width, LOSS_SCALE(), m_nerf.training.offsurface_weight, sdf_out, dloss_dsdf
 	);
 
-	m_nerf_network->backward(stream, *ctx, coords_matrix, out_matrix, dloss_matrix, nullptr, false, GradientMode::Accumulate);
+	density_model->backward(stream, *ctx, pos_matrix, out_matrix, dloss_matrix, nullptr, false, GradientMode::Accumulate);
 }
 
 __global__ void sphere_init_loss_kernel(
@@ -3361,6 +3963,19 @@ void Testbed::set_trainable_param_ranges(const std::vector<std::pair<uint32_t, u
 
 	(*leaf_optimizer_config)["trainable_ranges"] = json_ranges;
 	m_optimizer->update_hyperparams(m_network_config["optimizer"]);
+
+	if (m_nerf_network) {
+		const uint32_t rgb_begin = (uint32_t)m_nerf_network->density_network()->n_params();
+		const uint32_t rgb_end = rgb_begin + (uint32_t)m_nerf_network->rgb_network()->n_params();
+		bool geom_frozen = !ranges.empty();
+		for (const auto& range : ranges) {
+			if (range.first < rgb_begin || range.second > rgb_end) {
+				geom_frozen = false;
+				break;
+			}
+		}
+		m_nerf_network->set_geometry_frozen(geom_frozen);
+	}
 }
 
 double Testbed::param_range_checksum(uint32_t begin, uint32_t end) {
@@ -3431,8 +4046,6 @@ float Testbed::pretrain_from_mesh(const float* vertices, const uint32_t* faces, 
 	m_sdf.training.surface_offset_scale = length(vec3(0.5f)) / m_bounding_radius;
 
 	const uint32_t batch_size = next_multiple(t.pretrain_mesh_batch_size, BATCH_SIZE_GRANULARITY);
-	const uint32_t floats_per_coord = sizeof(NerfCoordinate) / sizeof(float) + m_nerf_network->n_extra_dims();
-	const uint32_t extra_stride = m_nerf_network->n_extra_dims() * sizeof(float);
 
 	const auto& density_model = m_nerf_network->density_model();
 	density_model->set_jit_fusion(m_nerf_network->jit_fusion());
@@ -3440,13 +4053,11 @@ float Testbed::pretrain_from_mesh(const float* vertices, const uint32_t* faces, 
 
 	GPUMemory<vec3> positions(batch_size);
 	GPUMemory<float> distances(batch_size);
-	GPUMemory<float> coords(batch_size * floats_per_coord);
 	GPUMemory<network_precision_t> sdf_out(batch_size * sdf_width);
 	GPUMemory<network_precision_t> dloss_dsdf(batch_size * sdf_width);
 	GPUMemory<float> loss_values(batch_size * sdf_width);
 
-	GPUMatrix<float> coords_matrix(coords.data(), floats_per_coord, batch_size);
-	const GPUMatrix<float> position_matrix = coords_matrix.slice_rows(0, m_nerf_network->pos_encoding()->input_width());
+	const GPUMatrix<float> position_matrix((float*)positions.data(), 3, batch_size);
 	const GPUMatrix<float> distance_matrix(distances.data(), 1, batch_size);
 	GPUMatrix<network_precision_t> sdf_matrix(sdf_out.data(), sdf_width, batch_size);
 	GPUMatrix<network_precision_t> dloss_matrix(dloss_dsdf.data(), sdf_width, batch_size);
@@ -3468,19 +4079,7 @@ float Testbed::pretrain_from_mesh(const float* vertices, const uint32_t* faces, 
 
 	for (uint32_t step = 0; step < t.pretrain_steps; ++step) {
 		generate_training_samples_sdf(positions.data(), distances.data(), batch_size, stream, false);
-
-		linear_kernel(
-			generate_nerf_network_inputs_from_positions,
-			0,
-			stream,
-			batch_size,
-			m_aabb,
-			positions.data(),
-			PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords.data(), 1, 0, extra_stride),
-			m_nerf.training.extra_dims_gpu.data(),
-			nullptr,
-			false
-		);
+		linear_kernel(warp_positions_in_place_kernel, 0, stream, batch_size, m_aabb, positions.data());
 
 		auto ctx = density_model->forward(stream, position_matrix, &sdf_matrix, false, false);
 		mape->evaluate(stream, LOSS_SCALE() * t.pretrain_sdf_weight, sdf_matrix, distance_matrix, loss_matrix, dloss_matrix);
@@ -3641,13 +4240,13 @@ float Testbed::pretrain_background(uint32_t n_steps, uint32_t n_rays) {
 		);
 		m_rng.advance();
 
-		m_background_network->inference_mixed_precision(stream, coords_matrix, out_matrix, false);
+		auto bg_ctx = m_background_network->forward(stream, coords_matrix, &out_matrix, false, false);
 		linear_kernel(background_pretrain_loss, 0, stream,
 			n_rays, n_samples, width, LOSS_SCALE(), background_color, m_nerf.training.loss_type,
 			m_nerf.background_rgb_activation, m_nerf.background_density_activation,
 			intervals.data(), targets.data(), mlp_out.data(), dloss_dmlp_out.data(), loss.data()
 		);
-		m_background_trainer->training_step(stream, coords_matrix, {}, nullptr, false, nullptr, false, GradientMode::Overwrite, &dloss_matrix);
+		m_background_network->backward(stream, *bg_ctx, coords_matrix, out_matrix, dloss_matrix, nullptr, false, GradientMode::Overwrite);
 		m_background_trainer->optimizer_step(stream, LOSS_SCALE());
 
 		if (step % 100 == 0 || step + 1 == n_steps) {
@@ -3733,24 +4332,28 @@ void Testbed::train_nerf(uint32_t target_batch_size, bool get_loss_scalar, cudaS
 		m_background_trainer->optimizer_step(stream, LOSS_SCALE());
 	}
 
-	{
-		float variance_gradient;
-		CUDA_CHECK_THROW(cudaMemcpyAsync(
-			&variance_gradient, m_nerf.training.variance_gradient_gpu.data(), sizeof(float), cudaMemcpyDeviceToHost, stream
-		));
-		CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
-
-		m_nerf.training.variance_opt.set_learning_rate(m_nerf.training.variance_learning_rate);
-		m_nerf.training.variance_opt.step(variance_gradient / LOSS_SCALE());
+	if (!m_nerf.training.step_readback_pinned) {
+		Testbed::Nerf::Training::StepReadback* raw_rb = nullptr;
+		CUDA_CHECK_THROW(cudaHostAlloc((void**)&raw_rb, sizeof(Testbed::Nerf::Training::StepReadback), cudaHostAllocDefault));
+		m_nerf.training.step_readback_pinned.reset(raw_rb);
 	}
-
-	++m_training_step;
+	auto* rb = m_nerf.training.step_readback_pinned.get();
+	CUDA_CHECK_THROW(cudaMemcpyAsync(&rb->variance_gradient, m_nerf.training.variance_gradient_gpu.data(), sizeof(float), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK_THROW(cudaMemcpyAsync(&rb->numsteps, m_nerf.training.counters_rgb.numsteps_counter.data(), sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK_THROW(cudaMemcpyAsync(&rb->numsteps_compacted, m_nerf.training.counters_rgb.numsteps_counter_compacted.data(), sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
 
 	if (envmap_gradient) {
 		m_envmap.trainer->optimizer_step(stream, LOSS_SCALE());
 	}
 
-	float loss_scalar = m_nerf.training.counters_rgb.update_after_training(target_batch_size, get_loss_scalar, m_background_network != nullptr, m_background_network ? m_nerf.training.n_samples_bg : 0, stream);
+	CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
+
+	m_nerf.training.variance_opt.set_learning_rate(m_nerf.training.variance_learning_rate);
+	m_nerf.training.variance_opt.step(rb->variance_gradient / LOSS_SCALE());
+
+	++m_training_step;
+
+	float loss_scalar = m_nerf.training.counters_rgb.update_after_training(target_batch_size, get_loss_scalar, m_background_network != nullptr, m_background_network ? m_nerf.training.n_samples_bg : 0, stream, rb->numsteps, rb->numsteps_compacted);
 	bool zero_records = m_nerf.training.counters_rgb.measured_batch_size == 0 && !m_background_network;
 	if (get_loss_scalar) {
 		m_loss_scalar.update(loss_scalar);
@@ -4027,7 +4630,6 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 	const uint32_t extra_stride = m_nerf_network->n_extra_dims() * sizeof(float); // extra stride on top of base NerfCoordinate struct
 	const uint32_t n_samples_bg = m_background_network ? m_nerf.training.n_samples_bg : 0;
 	const bool use_bg = n_samples_bg > 0;
-	const uint32_t n_bg_samples = counters.rays_per_batch * n_samples_bg;
 	const uint32_t bg_padded_output_width = use_bg ? m_background_network->padded_output_width() : 0;
 	const uint32_t bg_floats_per_coord = use_bg ? m_background_network->input_width() : BACKGROUND_INPUT_DIMS;
 
@@ -4044,12 +4646,9 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 		float,               // coords_gradient
 		float,               // max_level_compacted
 		uint32_t,            // ray_counter
-		float,               // coords_importance
-		network_precision_t, // sdf_out
-		float,               // bg_coords
-		float,               // bg_dt
-		network_precision_t, // bg_mlp_out
-		network_precision_t  // bg_dloss_dmlp_out
+		BgRayFgState,        // bg_fg_state
+		uint32_t,            // bg_active_rays
+		uint32_t             // bg_active_counter
 		>(
 		stream,
 		&alloc,
@@ -4064,12 +4663,9 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 		target_batch_size * floats_per_coord,
 		target_batch_size,
 		1,
-		std::max(n_importance * 2 * counters.rays_per_batch * floats_per_coord, 1u),
-		n_importance > 0 ? max_samples * m_nerf_network->padded_density_output_width() : 1u,
-		std::max(n_bg_samples * bg_floats_per_coord, 1u),
-		std::max(n_bg_samples, 1u),
-		std::max(n_bg_samples * bg_padded_output_width, 1u),
-		std::max(n_bg_samples * bg_padded_output_width, 1u)
+		use_bg ? counters.rays_per_batch : 1u,
+		use_bg ? counters.rays_per_batch : 1u,
+		1u
 	);
 
 	// TODO: C++17 structured binding
@@ -4084,12 +4680,9 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 	float* coords_gradient = std::get<8>(scratch);
 	float* max_level_compacted = std::get<9>(scratch);
 	uint32_t* ray_counter = std::get<10>(scratch);
-	float* coords_importance = std::get<11>(scratch);
-	network_precision_t* sdf_out = std::get<12>(scratch);
-	float* bg_coords = std::get<13>(scratch);
-	float* bg_dt = std::get<14>(scratch);
-	network_precision_t* bg_mlp_out = std::get<15>(scratch);
-	network_precision_t* bg_dloss_dmlp_out = std::get<16>(scratch);
+	BgRayFgState* bg_fg_state = std::get<11>(scratch);
+	uint32_t* bg_active_rays = std::get<12>(scratch);
+	uint32_t* bg_active_counter = std::get<13>(scratch);
 
 	uint32_t max_inference;
 	if (counters.measured_batch_size_before_compaction == 0) {
@@ -4130,6 +4723,9 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 
 	auto hg_enc = dynamic_cast<MultiLevelEncoding<network_precision_t>*>(m_encoding.get());
 
+	const NerfRayBatch batch{
+		ray_counter, counters.numsteps_counter.data(), ray_indices, rays_unnormalized, numsteps, {(NerfCoordinate*)coords, 1, 0, extra_stride}
+	};
 	linear_kernel(
 		generate_training_samples_nerf,
 		0,
@@ -4139,12 +4735,7 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 		max_inference,
 		n_rays_total,
 		m_rng,
-		ray_counter,
-		counters.numsteps_counter.data(),
-		ray_indices,
-		rays_unnormalized,
-		numsteps,
-		PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords, 1, 0, extra_stride),
+		batch,
 		m_nerf.training.n_images_for_training,
 		m_nerf.training.dataset.metadata_gpu.data(),
 		m_nerf.training.transforms_gpu.data(),
@@ -4167,28 +4758,7 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 	);
 
 	if (use_bg) {
-		// Slots past ray_counter are never written.
-		CUDA_CHECK_THROW(cudaMemsetAsync(bg_coords, 0, (size_t)n_bg_samples * bg_floats_per_coord * sizeof(float), stream));
-		CUDA_CHECK_THROW(cudaMemsetAsync(bg_dt, 0, (size_t)n_bg_samples * sizeof(float), stream));
-		CUDA_CHECK_THROW(cudaMemsetAsync(bg_dloss_dmlp_out, 0, (size_t)n_bg_samples * bg_padded_output_width * sizeof(network_precision_t), stream));
-
-		linear_kernel(
-			generate_background_samples_nerf, 0, stream,
-			counters.rays_per_batch,
-			ray_counter,
-			rays_unnormalized,
-			m_rng,
-			n_samples_bg,
-			m_aabb,
-			n_rays_total,
-			m_nerf.training.n_images_for_training,
-			ray_indices,
-			sample_image_proportional_to_error ? m_nerf.training.error_map.cdf_img.data() : nullptr,
-			m_nerf.training.extra_dims_gpu.data(),
-			bg_floats_per_coord - BACKGROUND_INPUT_DIMS,
-			bg_coords,
-			bg_dt
-		);
+		CUDA_CHECK_THROW(cudaMemsetAsync(bg_active_counter, 0, sizeof(uint32_t), stream));
 	}
 
 	if (hg_enc) {
@@ -4196,135 +4766,268 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 		hg_enc->set_max_level_gpu(m_max_level_rand_training ? max_level : nullptr);
 	}
 
-	if (n_importance > 0) {
-		PitchedPtr<NerfCoordinate> coords_ptr((NerfCoordinate*)coords, 1, 0, extra_stride);
-		GPUMatrix<float> importance_input((float*)coords, floats_per_coord, max_inference);
-		GPUMatrix<network_precision_t, RM> importance_sdf(sdf_out, m_nerf_network->padded_density_output_width(), max_inference);
-
-		for (uint32_t round = 0; round < 2; ++round) {
-			m_nerf_network->density(stream, importance_input, importance_sdf, false);
-			linear_kernel(
-				importance_sample_nerf,
-				0,
-				stream,
-				counters.rays_per_batch,
-				m_aabb,
-				ray_counter,
-				rays_unnormalized,
-				numsteps,
-				sdf_out,
-				sdf_out + ANISOTROPY_CHANNEL * max_inference,
-				coords_ptr,
-				n_importance,
-				round,
-				m_nerf.training.projected_area,
-				m_nerf.training.noise
-			);
-		}
-
-		linear_kernel(
-			merge_importance_samples_nerf,
-			0,
-			stream,
-			counters.rays_per_batch,
-			m_aabb,
-			ray_counter,
-			rays_unnormalized,
-			numsteps,
-			coords_ptr,
-			PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords_importance, 1, 0, extra_stride),
-			n_importance
-		);
-	}
-
-	GPUMatrix<float> coords_matrix((float*)coords, floats_per_coord, max_inference);
+	GPUMatrix<float> coords_matrix(coords, floats_per_coord, max_inference);
 	GPUMatrix<network_precision_t> rgbsigma_matrix(mlp_out, padded_output_width, max_inference);
-	m_network->inference_mixed_precision(stream, coords_matrix, rgbsigma_matrix, false);
-
-	GPUMatrix<float> bg_coords_matrix(bg_coords, bg_floats_per_coord, std::max(n_bg_samples, 1u));
-	GPUMatrix<network_precision_t> bg_rgbsigma_matrix(bg_mlp_out, std::max(bg_padded_output_width, 1u), std::max(n_bg_samples, 1u));
-	GPUMatrix<network_precision_t> bg_gradient_matrix(bg_dloss_dmlp_out, std::max(bg_padded_output_width, 1u), std::max(n_bg_samples, 1u));
-	if (use_bg) {
-		m_background_network->inference_mixed_precision(stream, bg_coords_matrix, bg_rgbsigma_matrix, false);
-	}
-
+	infer_nerf_samples(
+		stream, *m_nerf_network, m_aabb, batch, counters.rays_per_batch, n_importance, m_nerf.training.projected_area,
+		m_nerf.training.noise, coords_matrix, rgbsigma_matrix, false, m_max_level_rand_training
+	);
 
 	if (hg_enc) {
 		hg_enc->set_max_level_gpu(m_max_level_rand_training ? max_level_compacted : nullptr);
 	}
 
-	linear_kernel(
-		compute_loss_kernel_train_nerf,
-		0,
-		stream,
-		counters.rays_per_batch,
-		m_aabb,
-		n_rays_total,
-		m_rng,
-		target_batch_size,
-		ray_counter,
-		LOSS_SCALE(),
-		padded_output_width,
-		use_bg ? Buffer2DView<const vec4>{} : m_envmap.view(),
-		use_bg ? nullptr : envmap_gradient,
-		m_envmap.resolution,
-		m_envmap.loss_type,
-		m_background_color.rgb(),
-		m_color_space,
-		m_nerf.training.random_bg_color && !use_bg,
-		m_nerf.training.linear_colors,
-		m_nerf.training.n_images_for_training,
-		m_nerf.training.dataset.metadata_gpu.data(),
-		mlp_out,
-		counters.numsteps_counter_compacted.data(),
-		ray_indices,
-		rays_unnormalized,
-		numsteps,
-		PitchedPtr<const NerfCoordinate>((NerfCoordinate*)coords, 1, 0, extra_stride),
-		PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords_compacted, 1, 0, extra_stride),
-		dloss_dmlp_out,
-		m_nerf.training.loss_type,
-		m_nerf.training.depth_loss_type,
-		counters.loss.data(),
-		m_max_level_rand_training,
-		max_level_compacted,
-		m_nerf.rgb_activation,
-		m_nerf.density_activation,
-		m_nerf.training.snap_to_pixel_centers,
-		accumulate_error ? m_nerf.training.error_map.data.data() : nullptr,
-		sample_focal_plane_proportional_to_error ? m_nerf.training.error_map.cdf_x_cond_y.data() : nullptr,
-		sample_focal_plane_proportional_to_error ? m_nerf.training.error_map.cdf_y.data() : nullptr,
-		sample_image_proportional_to_error ? m_nerf.training.error_map.cdf_img.data() : nullptr,
-		m_nerf.training.error_map.resolution,
-		m_nerf.training.error_map.cdf_resolution,
-		include_sharpness_in_error ? m_nerf.training.dataset.sharpness_data.data() : nullptr,
-		m_nerf.training.dataset.sharpness_resolution,
-		m_nerf.training.sharpness_grid.data(),
-		m_nerf.density_grid.data(),
-		m_nerf.density_grid_mean.data(),
-		m_nerf.max_cascade,
-		m_nerf.training.cam_exposure_gpu.data(),
-		m_nerf.training.optimize_exposure ? m_nerf.training.cam_exposure_gradient_gpu.data() : nullptr,
-		m_nerf.training.depth_supervision_lambda,
-		rgb_blur_radius_now(),
-		m_nerf.training.near_distance,
-		neus_inv_s(),
-		neus_cos_anneal_ratio(),
-		m_nerf.training.projected_area,
-		m_nerf.training.noise,
-		m_nerf.training.eikonal_weight,
-		curvature_weight_at_level(m_nerf.training.curvature_weight),
-		fd_offset(),
-		use_bg ? bg_mlp_out : nullptr,
-		use_bg ? bg_dloss_dmlp_out : nullptr,
-		bg_dt,
-		n_samples_bg,
-		(int)bg_padded_output_width,
-		m_nerf.background_rgb_activation,
-		m_nerf.background_density_activation,
-		// no variance gradient while the floor binds
-		neus_inv_s() == std::exp(10.0f * m_nerf.training.variance_opt.variable()) ? m_nerf.training.variance_gradient_gpu.data() : nullptr
-	);
+	if (use_bg) {
+		linear_kernel(
+			foreground_prepass_bg_train_nerf,
+			0,
+			stream,
+			counters.rays_per_batch,
+			m_aabb,
+			n_rays_total,
+			m_rng,
+			target_batch_size,
+			ray_counter,
+			padded_output_width,
+			m_background_color.rgb(),
+			m_color_space,
+			m_nerf.training.linear_colors,
+			m_nerf.training.n_images_for_training,
+			m_nerf.training.dataset.metadata_gpu.data(),
+			mlp_out,
+			counters.numsteps_counter_compacted.data(),
+			ray_indices,
+			rays_unnormalized,
+			numsteps,
+			PitchedPtr<const NerfCoordinate>((NerfCoordinate*)coords, 1, 0, extra_stride),
+			m_max_level_rand_training,
+			m_nerf.rgb_activation,
+			m_nerf.training.snap_to_pixel_centers,
+			sample_focal_plane_proportional_to_error ? m_nerf.training.error_map.cdf_x_cond_y.data() : nullptr,
+			sample_focal_plane_proportional_to_error ? m_nerf.training.error_map.cdf_y.data() : nullptr,
+			sample_image_proportional_to_error ? m_nerf.training.error_map.cdf_img.data() : nullptr,
+			m_nerf.training.error_map.cdf_resolution,
+			m_nerf.training.cam_exposure_gpu.data(),
+			rgb_blur_radius_now(),
+			neus_inv_s(),
+			neus_cos_anneal_ratio(),
+			m_nerf.training.projected_area,
+			m_nerf.training.noise,
+			bg_fg_state,
+			bg_active_rays,
+			bg_active_counter
+		);
+
+		if (!m_nerf.training.step_readback_pinned) {
+			Testbed::Nerf::Training::StepReadback* raw_rb = nullptr;
+			CUDA_CHECK_THROW(cudaHostAlloc((void**)&raw_rb, sizeof(Testbed::Nerf::Training::StepReadback), cudaHostAllocDefault));
+			m_nerf.training.step_readback_pinned.reset(raw_rb);
+		}
+		auto* rb = m_nerf.training.step_readback_pinned.get();
+		CUDA_CHECK_THROW(cudaMemcpyAsync(&rb->bg_active_rays, bg_active_counter, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+		CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
+		const uint32_t n_bg_active_rays = rb->bg_active_rays;
+
+		// Evaluate & backprop background ONLY for foreground-unoccluded rays in single-forward chunks,
+		// freeing chunk activations before foreground training_step allocates its workspace.
+		if (n_bg_active_rays > 0) {
+			constexpr uint32_t MAX_BG_TRAIN_CHUNK = 1u << 19;
+			const uint32_t max_chunk_rays = std::max(1u, MAX_BG_TRAIN_CHUNK / n_samples_bg);
+			const uint32_t max_chunk_samples = next_multiple(std::min(n_bg_active_rays, max_chunk_rays) * n_samples_bg, BATCH_SIZE_GRANULARITY);
+
+			GPUMemoryArena::Allocation bg_alloc;
+			auto bg_scratch = allocate_workspace_and_distribute<float, float, network_precision_t, network_precision_t>(
+				stream, &bg_alloc,
+				max_chunk_samples * bg_floats_per_coord,
+				max_chunk_samples,
+				max_chunk_samples * bg_padded_output_width,
+				max_chunk_samples * bg_padded_output_width
+			);
+			float* chunk_bg_coords = std::get<0>(bg_scratch);
+			float* chunk_bg_dt = std::get<1>(bg_scratch);
+			network_precision_t* chunk_bg_out = std::get<2>(bg_scratch);
+			network_precision_t* chunk_bg_dloss = std::get<3>(bg_scratch);
+
+			for (uint32_t ray_off = 0; ray_off < n_bg_active_rays; ray_off += max_chunk_rays) {
+				const uint32_t chunk_rays = std::min(max_chunk_rays, n_bg_active_rays - ray_off);
+				const uint32_t chunk_samples = next_multiple(chunk_rays * n_samples_bg, BATCH_SIZE_GRANULARITY);
+
+				linear_kernel(
+					generate_active_background_samples_nerf, 0, stream,
+					chunk_rays + 1,
+					chunk_rays,
+					chunk_samples,
+					counters.rays_per_batch,
+					bg_active_rays + ray_off,
+					rays_unnormalized,
+					m_rng,
+					n_samples_bg,
+					m_aabb,
+					n_rays_total,
+					m_nerf.training.n_images_for_training,
+					ray_indices,
+					sample_image_proportional_to_error ? m_nerf.training.error_map.cdf_img.data() : nullptr,
+					m_nerf.training.extra_dims_gpu.data(),
+					bg_floats_per_coord - BACKGROUND_INPUT_DIMS,
+					chunk_bg_coords,
+					chunk_bg_dt
+				);
+
+				GPUMatrix<float> chunk_coords_mat(chunk_bg_coords, bg_floats_per_coord, chunk_samples);
+				GPUMatrix<network_precision_t> chunk_out_mat(chunk_bg_out, bg_padded_output_width, chunk_samples);
+				GPUMatrix<network_precision_t> chunk_dloss_mat(chunk_bg_dloss, bg_padded_output_width, chunk_samples);
+
+				auto bg_ctx = m_background_network->forward(stream, chunk_coords_mat, &chunk_out_mat, false, false);
+
+				linear_kernel(
+					compute_bg_loss_chunk_kernel, 0, stream,
+					chunk_rays + 1,
+					chunk_rays,
+					chunk_samples,
+					counters.rays_per_batch,
+					n_samples_bg,
+					(int)bg_padded_output_width,
+					LOSS_SCALE(),
+					m_background_color.rgb(),
+					m_color_space,
+					m_nerf.training.linear_colors,
+					m_nerf.training.loss_type,
+					m_nerf.background_rgb_activation,
+					m_nerf.background_density_activation,
+					bg_active_rays + ray_off,
+					bg_fg_state,
+					chunk_bg_dt,
+					chunk_bg_out,
+					chunk_bg_dloss
+				);
+
+				m_background_network->backward(
+					stream, *bg_ctx, chunk_coords_mat, chunk_out_mat, chunk_dloss_mat, nullptr, false,
+					ray_off == 0 ? GradientMode::Overwrite : GradientMode::Accumulate
+				);
+			}
+		} else {
+			CUDA_CHECK_THROW(cudaMemsetAsync(
+				m_background_network->gradients(), 0, sizeof(network_precision_t) * m_background_network->n_params(), stream
+			));
+		}
+
+		linear_kernel(
+			compute_fg_loss_after_bg_train_nerf,
+			0,
+			stream,
+			counters.rays_per_batch,
+			m_aabb,
+			ray_counter,
+			LOSS_SCALE(),
+			padded_output_width,
+			m_nerf.training.linear_colors,
+			m_nerf.training.dataset.metadata_gpu.data(),
+			mlp_out,
+			rays_unnormalized,
+			numsteps,
+			bg_fg_state,
+			PitchedPtr<const NerfCoordinate>((NerfCoordinate*)coords, 1, 0, extra_stride),
+			PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords_compacted, 1, 0, extra_stride),
+			dloss_dmlp_out,
+			m_nerf.training.loss_type,
+			m_nerf.training.depth_loss_type,
+			counters.loss.data(),
+			m_max_level_rand_training,
+			max_level_compacted,
+			m_nerf.rgb_activation,
+			accumulate_error ? m_nerf.training.error_map.data.data() : nullptr,
+			m_nerf.training.error_map.resolution,
+			include_sharpness_in_error ? m_nerf.training.dataset.sharpness_data.data() : nullptr,
+			m_nerf.training.dataset.sharpness_resolution,
+			m_nerf.training.sharpness_grid.data(),
+			m_nerf.max_cascade,
+			m_nerf.training.cam_exposure_gpu.data(),
+			m_nerf.training.optimize_exposure ? m_nerf.training.cam_exposure_gradient_gpu.data() : nullptr,
+			m_nerf.training.depth_supervision_lambda,
+			neus_inv_s(),
+			neus_cos_anneal_ratio(),
+			m_nerf.training.projected_area,
+			m_nerf.training.noise,
+			m_nerf.training.eikonal_weight,
+			curvature_weight_at_level(m_nerf.training.curvature_weight),
+			fd_offset(),
+			neus_inv_s() == std::exp(10.0f * m_nerf.training.variance_opt.variable()) ? m_nerf.training.variance_gradient_gpu.data() : nullptr
+		);
+	} else {
+		linear_kernel(
+			compute_loss_kernel_train_nerf,
+			0,
+			stream,
+			counters.rays_per_batch,
+			m_aabb,
+			n_rays_total,
+			m_rng,
+			target_batch_size,
+			ray_counter,
+			LOSS_SCALE(),
+			padded_output_width,
+			m_envmap.view(),
+			envmap_gradient,
+			m_envmap.resolution,
+			m_envmap.loss_type,
+			m_background_color.rgb(),
+			m_color_space,
+			m_nerf.training.random_bg_color,
+			m_nerf.training.linear_colors,
+			m_nerf.training.n_images_for_training,
+			m_nerf.training.dataset.metadata_gpu.data(),
+			mlp_out,
+			counters.numsteps_counter_compacted.data(),
+			ray_indices,
+			rays_unnormalized,
+			numsteps,
+			PitchedPtr<const NerfCoordinate>((NerfCoordinate*)coords, 1, 0, extra_stride),
+			PitchedPtr<NerfCoordinate>((NerfCoordinate*)coords_compacted, 1, 0, extra_stride),
+			dloss_dmlp_out,
+			m_nerf.training.loss_type,
+			m_nerf.training.depth_loss_type,
+			counters.loss.data(),
+			m_max_level_rand_training,
+			max_level_compacted,
+			m_nerf.rgb_activation,
+			m_nerf.density_activation,
+			m_nerf.training.snap_to_pixel_centers,
+			accumulate_error ? m_nerf.training.error_map.data.data() : nullptr,
+			sample_focal_plane_proportional_to_error ? m_nerf.training.error_map.cdf_x_cond_y.data() : nullptr,
+			sample_focal_plane_proportional_to_error ? m_nerf.training.error_map.cdf_y.data() : nullptr,
+			sample_image_proportional_to_error ? m_nerf.training.error_map.cdf_img.data() : nullptr,
+			m_nerf.training.error_map.resolution,
+			m_nerf.training.error_map.cdf_resolution,
+			include_sharpness_in_error ? m_nerf.training.dataset.sharpness_data.data() : nullptr,
+			m_nerf.training.dataset.sharpness_resolution,
+			m_nerf.training.sharpness_grid.data(),
+			m_nerf.density_grid.data(),
+			m_nerf.density_grid_mean.data(),
+			m_nerf.max_cascade,
+			m_nerf.training.cam_exposure_gpu.data(),
+			m_nerf.training.optimize_exposure ? m_nerf.training.cam_exposure_gradient_gpu.data() : nullptr,
+			m_nerf.training.depth_supervision_lambda,
+			rgb_blur_radius_now(),
+			m_nerf.training.near_distance,
+			neus_inv_s(),
+			neus_cos_anneal_ratio(),
+			m_nerf.training.projected_area,
+			m_nerf.training.noise,
+			m_nerf.training.eikonal_weight,
+			curvature_weight_at_level(m_nerf.training.curvature_weight),
+			fd_offset(),
+			nullptr,
+			nullptr,
+			nullptr,
+			0u,
+			0,
+			m_nerf.background_rgb_activation,
+			m_nerf.background_density_activation,
+			// no variance gradient while the floor binds
+			neus_inv_s() == std::exp(10.0f * m_nerf.training.variance_opt.variable()) ? m_nerf.training.variance_gradient_gpu.data() : nullptr
+		);
+	}
 
 	fill_rollover_and_rescale<network_precision_t><<<n_blocks_linear(target_batch_size * padded_output_width), N_THREADS_LINEAR, 0, stream>>>(
 		target_batch_size, padded_output_width, counters.numsteps_counter_compacted.data(), dloss_dmlp_out
@@ -4350,27 +5053,6 @@ void Testbed::train_nerf_step(uint32_t target_batch_size, Testbed::NerfCounters&
 		GradientMode::Overwrite,
 		&gradient_matrix
 	);
-
-	if (use_bg) {
-		constexpr uint32_t MAX_BG_TRAIN_CHUNK = 1u << 19;
-		if (n_bg_samples <= MAX_BG_TRAIN_CHUNK) {
-			m_background_trainer->training_step(
-				stream, bg_coords_matrix, {}, nullptr, false, nullptr, false, GradientMode::Overwrite, &bg_gradient_matrix
-			);
-		} else {
-			for (uint32_t offset = 0; offset < n_bg_samples; offset += MAX_BG_TRAIN_CHUNK) {
-				const uint32_t chunk = std::min(MAX_BG_TRAIN_CHUNK, n_bg_samples - offset);
-				auto coords_slice = bg_coords_matrix.slice_cols(offset, chunk);
-				auto grad_slice = bg_gradient_matrix.slice_cols(offset, chunk);
-				GPUMatrix<network_precision_t> chunk_out{bg_padded_output_width, chunk, stream};
-				auto bg_ctx = m_background_network->forward(stream, coords_slice, &chunk_out, false, false);
-				m_background_network->backward(
-					stream, *bg_ctx, coords_slice, chunk_out, grad_slice, nullptr, false,
-					offset == 0 ? GradientMode::Overwrite : GradientMode::Accumulate
-				);
-			}
-		}
-	}
 
 	if (train_camera) {
 		// Compute camera gradients
@@ -4589,9 +5271,9 @@ void Testbed::compute_mesh_vertex_colors() {
 	}
 }
 
-GPUMemory<float> Testbed::get_density_on_grid(ivec3 res3d, const BoundingBox& aabb, const mat3& render_aabb_to_local) {
+void Testbed::fill_density_on_grid(GPUMemory<float>& density, ivec3 res3d, const BoundingBox& aabb, const mat3& render_aabb_to_local, bool acquire_jit_guard) {
 	const uint32_t n_elements = (res3d.x * res3d.y * res3d.z);
-	GPUMemory<float> density(n_elements);
+	density.enlarge(n_elements);
 
 	const uint32_t batch_size = std::min(n_elements, 1u << 20);
 	bool nerf_mode = m_testbed_mode == ETestbedMode::Nerf;
@@ -4607,6 +5289,13 @@ GPUMemory<float> Testbed::get_density_on_grid(ivec3 res3d, const BoundingBox& aa
 	network_precision_t* mlp_out = std::get<1>(scratch);
 
 	BoundingBox unit_cube = BoundingBox{vec3(0.0f), vec3(1.0f)};
+
+	// Hold a single JIT layout guard across all 1M chunks instead of converting weights on every chunk.
+	ScopeGuard density_jit_guard;
+	if (acquire_jit_guard && nerf_mode && m_nerf_network->can_jit_density()) {
+		m_nerf_network->density_model()->set_jit_fusion(true);
+		density_jit_guard = m_nerf_network->density_model()->jit_guard(m_stream.get(), true);
+	}
 
 	// Process 1m elements at a time so grid positions never require O(res^3) workspace.
 	for (uint32_t offset = 0; offset < n_elements; offset += batch_size) {
@@ -4647,7 +5336,11 @@ GPUMemory<float> Testbed::get_density_on_grid(ivec3 res3d, const BoundingBox& aa
 			m_nerf.max_cascade
 		);
 	}
+}
 
+GPUMemory<float> Testbed::get_density_on_grid(ivec3 res3d, const BoundingBox& aabb, const mat3& render_aabb_to_local) {
+	GPUMemory<float> density((size_t)res3d.x * res3d.y * res3d.z);
+	fill_density_on_grid(density, res3d, aabb, render_aabb_to_local, true);
 	return density;
 }
 

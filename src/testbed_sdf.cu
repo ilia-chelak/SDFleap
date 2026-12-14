@@ -1530,8 +1530,6 @@ void Testbed::generate_training_samples_sdf(vec3* positions, float* distances, u
 		true,
 		stream
 	);
-
-	CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
 }
 
 __global__ void generate_grid_samples_sdf_uniform(ivec3 res_3d, BoundingBox aabb, const mat3& render_aabb_to_local, vec3* __restrict__ out) {

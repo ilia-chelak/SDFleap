@@ -37,7 +37,7 @@ import pyngp as ngp  # noqa: E402
 from config import VRAM_MODES, format_vram_mode, load_config, resolve_vram_mode  # noqa: E402
 from dense_init.da3 import read_map  # noqa: E402
 from eval_dtu.mesh_to_idr import to_raw_frame  # noqa: E402
-from mesh_extract import block_size_for_mode, marching_cubes_mesh  # noqa: E402
+from mesh_extract import block_size_for_mode, export_binary_ply, marching_cubes_mesh  # noqa: E402
 from mesh_init import CYCLE, load_init_mesh, to_ngp  # noqa: E402
 from nerf_frame import UNCYCLE, load_colmap_sparse  # noqa: E402
 
@@ -162,8 +162,12 @@ def main_loop(tb, steps, depth_decay=None):
 
 def export_raw_mesh(tb, res, meta, out_path, block=None):
 	mesh = marching_cubes_mesh(tb, res, block=block)
-	mesh.vertices = to_raw_frame(mesh.vertices, np.array(meta["dense_center"]), meta["dense_radius"])
-	mesh.export(str(out_path))
+	vertices = to_raw_frame(mesh.vertices, np.array(meta["dense_center"]), meta["dense_radius"])
+	if str(out_path).lower().endswith(".ply"):
+		export_binary_ply(out_path, vertices, mesh.faces)
+	else:
+		mesh.vertices = vertices
+		mesh.export(str(out_path))
 
 
 def main():

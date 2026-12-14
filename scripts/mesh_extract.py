@@ -4,12 +4,40 @@ import numpy as np
 import pyngp as ngp
 import trimesh
 
-BLOCK = 512  # samples per axis per block in full-VRAM mode; marching_cubes rounds up to a multiple of 16
+BLOCK = 528  # samples per axis per block in full-VRAM mode (4^3=64 tiles at 2048 vs 5^3=125 at 512)
 LOW_VRAM_BLOCK = 272  # 8 tiles/axis at 2048 (vs 9 at 256), ~6.7x smaller workspace (~322 MiB vs ~2.15 GiB)
 
 
 def block_size_for_mode(vram_mode="full"):
 	return LOW_VRAM_BLOCK if vram_mode == "low" else BLOCK
+
+
+def export_binary_ply(path, vertices, faces):
+	"""Write a binary little-endian PLY mesh directly (same schema as trimesh.export, much faster for large meshes)."""
+	verts = np.ascontiguousarray(vertices, dtype="<f4")
+	faces_i32 = np.ascontiguousarray(faces, dtype="<i4")
+	header = (
+		"ply\n"
+		"format binary_little_endian 1.0\n"
+		f"element vertex {len(verts)}\n"
+		"property float x\n"
+		"property float y\n"
+		"property float z\n"
+		f"element face {len(faces_i32)}\n"
+		"property list uchar int vertex_indices\n"
+		"end_header\n"
+	).encode("ascii")
+	face_dtype = np.dtype([("n", "<u1"), ("idx", "<i4", (3,))])
+	chunk_rows = 4_000_000
+	with open(str(path), "wb") as f:
+		f.write(header)
+		verts.tofile(f)
+		for offset in range(0, len(faces_i32), chunk_rows):
+			sub = faces_i32[offset:offset + chunk_rows]
+			buf = np.empty(len(sub), dtype=face_dtype)
+			buf["n"] = 3
+			buf["idx"] = sub
+			buf.tofile(f)
 
 
 def save_marching_cubes_mesh(tb, path, res, block=None):
@@ -18,7 +46,11 @@ def save_marching_cubes_mesh(tb, path, res, block=None):
 	if res <= block:
 		tb.compute_and_save_marching_cubes_mesh(str(path), [res] * 3, thresh=0.0)
 		return
-	marching_cubes_mesh(tb, res, block=block).export(str(path))
+	mesh = marching_cubes_mesh(tb, res, block=block)
+	if str(path).lower().endswith(".ply"):
+		export_binary_ply(path, mesh.vertices, mesh.faces)
+	else:
+		mesh.export(str(path))
 
 
 def marching_cubes_mesh(tb, res, block=None):
@@ -27,60 +59,19 @@ def marching_cubes_mesh(tb, res, block=None):
 	if res <= block:
 		mesh = tb.compute_marching_cubes_mesh(resolution=[res] * 3, thresh=0.0, geometry_only=True)
 		vertices = np.asarray(mesh["V"], np.float32)
-		faces = np.asarray(mesh["F"], np.int64)
+		faces = np.asarray(mesh["F"], np.int32)
 	else:
 		vertices, faces = tiled_marching_cubes(tb, res, block=block)
 	# As save_mesh (marching_cubes.cu): network space (y, z, x) -> ngp world, and the face winding reversed.
 	d = tb.nerf.training.dataset
-	vertices = (vertices[:, [2, 0, 1]] - np.array(d.offset)) / d.scale
+	vertices = (vertices[:, [2, 0, 1]] - np.asarray(d.offset, np.float32)) / np.float32(d.scale)
 	return trimesh.Trimesh(vertices, faces[:, ::-1], process=False)
 
 
 def tiled_marching_cubes(tb, res, block=BLOCK):
 	"""(vertices in network space, faces) of the res^3 grid spanning the render aabb (in render_aabb_to_local's frame)."""
-	lo, hi = np.array(tb.render_aabb.min, np.float64), np.array(tb.render_aabb.max, np.float64)
-	to_local = np.array(tb.render_aabb_to_local, np.float64)
-	cell = (hi - lo) / (res - 1)
-	cubes, step = res - 1, block - 1
-	# Block b owns cubes [b * step, (b + 1) * step); the last block starts early so it stays block samples wide.
-	tiles = [(min(s, cubes - step), s, min(s + step, cubes)) for s in range(0, cubes, step)]
-
-	keys, positions, face_keys = [], [], []
-	try:
-		for sx, ox0, ox1 in tiles:
-			for sy, oy0, oy1 in tiles:
-				for sz, oz0, oz1 in tiles:
-					start = np.array([sx, sy, sz])
-					# An explicit aabb argument would drop render_aabb_to_local, so each block is set as the render aabb.
-					tb.render_aabb = ngp.BoundingBox(lo + start * cell, lo + (start + step) * cell)
-					mesh = tb.compute_marching_cubes_mesh(resolution=[block] * 3, thresh=0.0, geometry_only=True)
-					v, f = np.asarray(mesh["V"], np.float64), np.asarray(mesh["F"], np.int64)
-					if len(f) == 0:
-						continue
-					g = (v @ to_local.T - lo) / cell  # global lattice coordinates
-					cube = np.floor(g[f].mean(1)).astype(np.int64)
-					own = np.all((cube >= [ox0, oy0, oz0]) & (cube < [ox1, oy1, oz1]), axis=1)
-					f = f[own]
-					if len(f) == 0:
-						continue
-					used = np.unique(f)
-					k = lattice_edge_keys(g[used], res)
-					remap = np.zeros(len(v), np.int64)
-					remap[used] = np.arange(len(used))
-					keys.append(k)
-					positions.append(v[used])
-					face_keys.append(k[remap[f]])
-	finally:
-		tb.render_aabb = ngp.BoundingBox(lo, hi)
-
-	if not keys:
-		return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int64)
-	keys = np.concatenate(keys)
-	unique, first = np.unique(keys, return_index=True)
-	vertices = np.concatenate(positions)[first]
-	faces = np.searchsorted(unique, np.concatenate(face_keys))
-	faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
-	return vertices.astype(np.float32), faces.astype(np.int64)
+	mesh = tb.compute_tiled_marching_cubes_mesh(int(res), int(block), 0.0)
+	return np.asarray(mesh["V"], np.float32), np.asarray(mesh["F"], np.int32)
 
 
 def lattice_edge_keys(g, res):

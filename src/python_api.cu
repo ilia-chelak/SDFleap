@@ -13,9 +13,14 @@
  */
 
 #include <neural-graphics-primitives/common_device.cuh>
+#include <neural-graphics-primitives/marching_cubes.h>
+#include <neural-graphics-primitives/nerf_network.h>
 #include <neural-graphics-primitives/testbed.h>
 #include <neural-graphics-primitives/thread_pool.h>
 #include <neural-graphics-primitives/triangle_bvh.cuh>
+
+#include <cmath>
+#include <unordered_map>
 
 #include <json/json.hpp>
 
@@ -165,6 +170,180 @@ pybind11::dict Testbed::compute_marching_cubes_mesh(ivec3 res3d, BoundingBox aab
 	}
 
 	return py::dict(py::arg("V") = cpuverts, py::arg("N") = cpunormals, py::arg("C") = cpucolors, py::arg("F") = cpuindices);
+}
+
+pybind11::dict Testbed::compute_tiled_marching_cubes_mesh(int res, int block, float thresh) {
+	block = (int)next_multiple((unsigned int)block, 16u);
+	const BoundingBox full_aabb = m_testbed_mode == ETestbedMode::Nerf ? m_render_aabb : m_aabb;
+	const mat3 to_local = m_testbed_mode == ETestbedMode::Nerf ? m_render_aabb_to_local : mat3::identity();
+
+	const double lo[3] = { full_aabb.min.x, full_aabb.min.y, full_aabb.min.z };
+	const double hi[3] = { full_aabb.max.x, full_aabb.max.y, full_aabb.max.z };
+	const double cell[3] = { (hi[0] - lo[0]) / (res - 1), (hi[1] - lo[1]) / (res - 1), (hi[2] - lo[2]) / (res - 1) };
+	const double inv_cell[3] = { 1.0 / cell[0], 1.0 / cell[1], 1.0 / cell[2] };
+	const int cubes = res - 1;
+	const int step = block - 1;
+
+	struct TileRange { int s, o0, o1; };
+	std::vector<TileRange> tiles;
+	for (int s = 0; s < cubes; s += step) {
+		tiles.push_back({ std::min(s, cubes - step), s, std::min(s + step, cubes) });
+	}
+
+	// Hold one JIT guard and reuse GPU buffers across all tiles so we avoid repeated multi-GB allocations.
+	ScopeGuard density_jit_guard;
+	if (m_testbed_mode == ETestbedMode::Nerf && m_nerf_network && m_nerf_network->can_jit_density()) {
+		m_nerf_network->density_model()->set_jit_fusion(true);
+		density_jit_guard = m_nerf_network->density_model()->jit_guard(m_stream.get(), true);
+	}
+
+	const ivec3 block3d{block, block, block};
+	GPUMemory<float> density((size_t)block * block * block);
+	GPUMemory<int> vertex_grid;
+	GPUMemory<uint32_t> counters;
+	GPUMemory<vec3> gpu_verts;
+	GPUMemory<uint32_t> gpu_indices;
+
+	std::vector<vec3> host_verts;
+	std::vector<uint32_t> host_indices;
+	std::vector<double> gx_arr, gy_arr, gz_arr;
+	std::vector<uint8_t> face_own;
+	std::vector<uint8_t> vert_used;
+	std::vector<int32_t> remap;
+
+	std::vector<vec3> out_verts;
+	std::vector<int32_t> out_faces;
+	std::unordered_map<int64_t, int32_t> dedup_map;
+	dedup_map.reserve(1 << 19);
+
+	ThreadPool pool;
+	const int64_t n_key = (int64_t)res + 1;
+
+	auto edge_key = [n_key](double gx, double gy, double gz) -> int64_t {
+		const double rx = std::nearbyint(gx), ry = std::nearbyint(gy), rz = std::nearbyint(gz);
+		const double dx = std::abs(gx - rx), dy = std::abs(gy - ry), dz = std::abs(gz - rz);
+		int axis = 0;
+		double dmax = dx;
+		if (dy > dmax) { dmax = dy; axis = 1; }
+		if (dz > dmax) { dmax = dz; axis = 2; }
+		const bool corner = dmax < 0.01;
+		int64_t ix = (int64_t)rx, iy = (int64_t)ry, iz = (int64_t)rz;
+		if (!corner) {
+			if (axis == 0) ix = (int64_t)std::floor(gx);
+			else if (axis == 1) iy = (int64_t)std::floor(gy);
+			else iz = (int64_t)std::floor(gz);
+		}
+		const int64_t code = corner ? 3 : axis;
+		return ((ix * n_key + iy) * n_key + iz) * 4 + code;
+	};
+
+	const double m00 = to_local[0][0], m01 = to_local[1][0], m02 = to_local[2][0];
+	const double m10 = to_local[0][1], m11 = to_local[1][1], m12 = to_local[2][1];
+	const double m20 = to_local[0][2], m21 = to_local[1][2], m22 = to_local[2][2];
+
+	for (const auto& tx : tiles) {
+		for (const auto& ty : tiles) {
+			for (const auto& tz : tiles) {
+				BoundingBox tile_aabb{
+					vec3{ (float)(lo[0] + tx.s * cell[0]), (float)(lo[1] + ty.s * cell[1]), (float)(lo[2] + tz.s * cell[2]) },
+					vec3{ (float)(lo[0] + (tx.s + step) * cell[0]), (float)(lo[1] + (ty.s + step) * cell[1]), (float)(lo[2] + (tz.s + step) * cell[2]) }
+				};
+				fill_density_on_grid(density, block3d, tile_aabb, to_local, false);
+				marching_cubes_gpu_reuse(m_stream.get(), tile_aabb, to_local, block3d, thresh, density, vertex_grid, counters, gpu_verts, gpu_indices, false, false);
+
+				const size_t nv = gpu_verts.size();
+				const size_t ni = gpu_indices.size();
+				const size_t nf = ni / 3;
+				if (nf == 0) continue;
+
+				host_verts.resize(nv);
+				host_indices.resize(ni);
+				CUDA_CHECK_THROW(cudaMemcpy(host_verts.data(), gpu_verts.data(), nv * sizeof(vec3), cudaMemcpyDeviceToHost));
+				CUDA_CHECK_THROW(cudaMemcpy(host_indices.data(), gpu_indices.data(), ni * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+				gx_arr.resize(nv); gy_arr.resize(nv); gz_arr.resize(nv);
+				pool.parallel_for<size_t>(0, nv, [&](size_t i) {
+					const double vx = host_verts[i].x, vy = host_verts[i].y, vz = host_verts[i].z;
+					gx_arr[i] = (m00 * vx + m01 * vy + m02 * vz - lo[0]) * inv_cell[0];
+					gy_arr[i] = (m10 * vx + m11 * vy + m12 * vz - lo[1]) * inv_cell[1];
+					gz_arr[i] = (m20 * vx + m21 * vy + m22 * vz - lo[2]) * inv_cell[2];
+				});
+
+				face_own.resize(nf);
+				vert_used.assign(nv, 0);
+				pool.parallel_for<size_t>(0, nf, [&](size_t f) {
+					const uint32_t i0 = host_indices[f * 3 + 0];
+					const uint32_t i1 = host_indices[f * 3 + 1];
+					const uint32_t i2 = host_indices[f * 3 + 2];
+					const int cx = (int)std::floor((gx_arr[i0] + gx_arr[i1] + gx_arr[i2]) * (1.0 / 3.0));
+					const int cy = (int)std::floor((gy_arr[i0] + gy_arr[i1] + gy_arr[i2]) * (1.0 / 3.0));
+					const int cz = (int)std::floor((gz_arr[i0] + gz_arr[i1] + gz_arr[i2]) * (1.0 / 3.0));
+					const bool own = (cx >= tx.o0 && cx < tx.o1 && cy >= ty.o0 && cy < ty.o1 && cz >= tz.o0 && cz < tz.o1);
+					face_own[f] = own ? 1 : 0;
+					if (own) {
+						vert_used[i0] = 1;
+						vert_used[i1] = 1;
+						vert_used[i2] = 1;
+					}
+				});
+
+				remap.resize(nv);
+				const double bx0 = tx.o0 + 0.02, bx1 = tx.o1 - 0.02;
+				const double by0 = ty.o0 + 0.02, by1 = ty.o1 - 0.02;
+				const double bz0 = tz.o0 + 0.02, bz1 = tz.o1 - 0.02;
+				for (size_t i = 0; i < nv; ++i) {
+					if (!vert_used[i]) continue;
+					const double gx = gx_arr[i], gy = gy_arr[i], gz = gz_arr[i];
+					const bool is_boundary = (gx <= bx0 || gx >= bx1 || gy <= by0 || gy >= by1 || gz <= bz0 || gz >= bz1);
+					if (!is_boundary) {
+						const double dmax = std::max(
+							std::abs(gx - std::nearbyint(gx)),
+							std::max(std::abs(gy - std::nearbyint(gy)), std::abs(gz - std::nearbyint(gz)))
+						);
+						if (dmax >= 0.01) {
+							remap[i] = (int32_t)out_verts.size();
+							out_verts.push_back(host_verts[i]);
+							continue;
+						}
+					}
+					const int64_t key = edge_key(gx, gy, gz);
+					auto it = dedup_map.find(key);
+					if (it != dedup_map.end()) {
+						remap[i] = it->second;
+					} else {
+						const int32_t id = (int32_t)out_verts.size();
+						dedup_map.emplace(key, id);
+						out_verts.push_back(host_verts[i]);
+						remap[i] = id;
+					}
+				}
+
+				for (size_t f = 0; f < nf; ++f) {
+					if (!face_own[f]) continue;
+					const int32_t a = remap[host_indices[f * 3 + 0]];
+					const int32_t b = remap[host_indices[f * 3 + 1]];
+					const int32_t c = remap[host_indices[f * 3 + 2]];
+					if (a != b && b != c && a != c) {
+						out_faces.push_back(a);
+						out_faces.push_back(b);
+						out_faces.push_back(c);
+					}
+				}
+			}
+		}
+	}
+
+	const ssize_t n_out_v = (ssize_t)out_verts.size();
+	const ssize_t n_out_f = (ssize_t)(out_faces.size() / 3);
+	py::array_t<float> py_verts({n_out_v, (ssize_t)3});
+	py::array_t<int32_t> py_faces({n_out_f, (ssize_t)3});
+	if (n_out_v > 0) {
+		memcpy(py_verts.request().ptr, out_verts.data(), out_verts.size() * sizeof(vec3));
+	}
+	if (n_out_f > 0) {
+		memcpy(py_faces.request().ptr, out_faces.data(), out_faces.size() * sizeof(int32_t));
+	}
+	return py::dict(py::arg("V") = py_verts, py::arg("F") = py_faces);
 }
 
 // Returns RGBA and depth buffers
@@ -806,6 +985,14 @@ PYBIND11_MODULE(pyngp, m) {
 			"`thresh` is the density threshold; use 0 for SDF; 2.5 works well for NeRF. "
 			"If `geometry_only` is true, skips normals/colors/optimizer setup and clears GPU mesh buffers after copying V and F. "
 			"If the aabb parameter specifies an inside-out (\"empty\") box (default), the current render_aabb bounding box is used."
+		)
+		.def(
+			"compute_tiled_marching_cubes_mesh",
+			&Testbed::compute_tiled_marching_cubes_mesh,
+			py::arg("res"),
+			py::arg("block") = 528,
+			py::arg("thresh") = 0.0f,
+			"Compute a tiled marching cubes mesh on a res^3 grid over render_aabb in C++ with reused GPU buffers and lattice-edge stitching."
 		)
 		.def(
 			"free_training_data",
