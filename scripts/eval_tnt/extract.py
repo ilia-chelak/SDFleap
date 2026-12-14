@@ -17,7 +17,8 @@ sys.path.append(os.path.dirname(HERE))
 sys.path.append(os.path.join(os.path.dirname(HERE), "eval_dtu"))
 from align import gof_to_gt  # noqa: E402
 import pyngp as ngp  # noqa: E402
-from mesh_extract import marching_cubes_mesh  # noqa: E402
+from config import VRAM_MODES, resolve_vram_mode  # noqa: E402
+from mesh_extract import block_size_for_mode, marching_cubes_mesh  # noqa: E402
 from mesh_to_idr import to_raw_frame  # noqa: E402
 from nerf_frame import OFFSET, SCALE  # noqa: E402
 
@@ -28,11 +29,14 @@ def parse_args():
 	parser.add_argument("--gt_root", required=True, help="TnT dataset root holding <Scene>/ with GT .ply, _trans.txt, and logs.")
 	parser.add_argument("--res", type=int, default=2048, help="Marching-cubes resolution per axis over the GT cube.")
 	parser.add_argument("--scene", default=None, help="Scene name (default: inferred from run_config.json's scene folder name).")
+	parser.add_argument("--vram-mode", choices=VRAM_MODES, default="auto",
+	                    help="VRAM budget mode: 'auto' (low on <=16 GB GPUs, full on >16 GB), 'low' (12 GB), or 'full'.")
 	return parser.parse_args()
 
 
 if __name__ == "__main__":
 	args = parse_args()
+	vram_mode = resolve_vram_mode(args.vram_mode)
 	with open(os.path.join(args.run, "run_config.json")) as f:
 		rc = json.load(f)
 	scene_dir = rc["scene"]
@@ -50,11 +54,10 @@ if __name__ == "__main__":
 	half = SCALE * L / 2 / (s * r)
 
 	tb = ngp.Testbed(ngp.TestbedMode.Nerf)
-	tb.load_training_data(scene_dir)
 	tb.load_snapshot(os.path.join(args.run, "final.msgpack"))
 	tb.render_aabb_to_local = R
 	tb.render_aabb = ngp.BoundingBox(center - half, center + half)
-	mesh = marching_cubes_mesh(tb, args.res)
+	mesh = marching_cubes_mesh(tb, args.res, block=block_size_for_mode(vram_mode))
 	print(f"{scene}: {len(mesh.faces)} faces", flush=True)
 	mesh.vertices = to_raw_frame(mesh.vertices, c, r)
 	mesh.export(os.path.join(args.run, "mesh_gof.ply"))

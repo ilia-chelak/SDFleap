@@ -4209,7 +4209,7 @@ void Testbed::reset_network(bool clear_density_grid) {
 			json& bg_config = config["background"];
 
 			for (const auto& m : m_nerf.training.dataset.metadata) {
-				if (m.image_data_type != EImageDataType::Byte) {
+				if (m.pixels && m.image_data_type != EImageDataType::Byte) {
 					throw std::runtime_error{"Background model ignores alpha, which needs 8-bit images: others are stored premultiplied."};
 				}
 			}
@@ -5032,7 +5032,7 @@ void Testbed::render_frame_epilogue(
 					m_ground_truth_alpha,
 					metadata.depth,
 					1.0f / m_nerf.training.dataset.scale,
-					metadata.resolution,
+					metadata.depth_resolution.x > 0 ? metadata.depth_resolution : metadata.resolution,
 					m_fov_axis,
 					m_zoom,
 					vec2(0.5f),

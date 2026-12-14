@@ -11,7 +11,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from config import load_config  # noqa: E402
+from config import VRAM_MODES, load_config, resolve_vram_mode  # noqa: E402
 
 
 def parse_args():
@@ -21,6 +21,8 @@ def parse_args():
 	p.add_argument("--out", required=True, help="Output directory (writes mesh.ply, final.msgpack, previews).")
 	p.add_argument("--scene-dir", default=None, help="Directory for prepared scene data (default: <out>/scene).")
 	p.add_argument("--skip-prepare", action="store_true", help="Reuse an existing prepared scene directory.")
+	p.add_argument("--vram-mode", choices=VRAM_MODES, default=None,
+	               help="VRAM budget mode: 'auto' (low on <=16 GB GPUs, full on >16 GB), 'low' (12 GB), or 'full'. Overrides config.")
 	return p.parse_args()
 
 
@@ -28,6 +30,8 @@ def main():
 	args = parse_args()
 	out = Path(args.out).resolve()
 	scene_dir = Path(args.scene_dir).resolve() if args.scene_dir else out / "scene"
+	cfg = load_config(args.config)
+	vram_mode = resolve_vram_mode(args.vram_mode, cfg)
 
 	if not args.skip_prepare:
 		subprocess.run([
@@ -35,6 +39,7 @@ def main():
 			"--scan", str(Path(args.scan).resolve()),
 			"--config", str(Path(args.config).resolve()),
 			"--out", str(scene_dir),
+			"--vram-mode", vram_mode,
 		], check=True)
 
 	subprocess.run([
@@ -42,9 +47,10 @@ def main():
 		"--scene", str(scene_dir),
 		"--config", str(Path(args.config).resolve()),
 		"--out", str(out),
+		"--vram-mode", vram_mode,
 	], check=True)
 
-	cull = load_config(args.config).get("cull")
+	cull = cfg.get("cull")
 	if cull is not None:
 		flags = []
 		for k, v in cull.items():

@@ -30,6 +30,7 @@
 #define _USE_MATH_DEFINES
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -158,6 +159,7 @@ NerfDataset create_empty_nerf_dataset(size_t n_images, int aabb_scale, bool is_h
 	result.xforms.resize(n_images);
 	result.metadata.resize(n_images);
 	result.pixelmemory.resize(n_images);
+	result.host_pixelmemory.resize(n_images);
 	result.depthmemory.resize(n_images);
 	result.raymemory.resize(n_images);
 	result.scale = NERF_SCALE;
@@ -270,7 +272,7 @@ bool read_focal_length(const nlohmann::json &json, vec2 &focal_length, const ive
 	return true;
 }
 
-NerfDataset load_nerf(const std::vector<fs::path>& jsonpaths, float sharpen_amount) {
+NerfDataset load_nerf(const std::vector<fs::path>& jsonpaths, float sharpen_amount, size_t max_gpu_image_bytes) {
 	if (jsonpaths.empty()) {
 		throw std::runtime_error{"Cannot load NeRF data from an empty set of paths."};
 	}
@@ -397,6 +399,7 @@ NerfDataset load_nerf(const std::vector<fs::path>& jsonpaths, float sharpen_amou
 	result.xforms.resize(result.n_images);
 	result.metadata.resize(result.n_images);
 	result.pixelmemory.resize(result.n_images);
+	result.host_pixelmemory.resize(result.n_images);
 	result.depthmemory.resize(result.n_images);
 	result.raymemory.resize(result.n_images);
 
@@ -721,27 +724,53 @@ NerfDataset load_nerf(const std::vector<fs::path>& jsonpaths, float sharpen_amou
 	result.sharpness_resolution = { 128, 72 };
 	result.sharpness_data.enlarge( result.sharpness_resolution.x * result.sharpness_resolution.y *  result.n_images );
 
-	// copy / convert images to the GPU
+	bool can_map_host = false;
+	if (max_gpu_image_bytes > 0) {
+		int dev = 0;
+		cudaDeviceProp prop = {};
+		if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+			can_map_host = prop.canMapHostMemory != 0;
+		}
+	}
+
+	// copy / convert images to the GPU (or mapped pinned host memory beyond max_gpu_image_bytes)
+	size_t gpu_image_bytes_used = 0;
+	size_t host_image_bytes_used = 0;
+	size_t n_host_staged = 0;
 	for (uint32_t i = 0; i < result.n_images; ++i) {
 		const LoadedImageInfo& m = images[i];
-		result.set_training_image(i, m.res, m.pixels, m.depth_pixels, m.depth_scale * result.scale, m.image_data_on_gpu, m.image_type, EDepthDataType::UShort, sharpen_amount, m.white_transparent, m.black_transparent, m.mask_color, m.rays);
+		size_t img_bytes = (size_t)product(m.res) * 4 * image_type_size(m.image_type);
+		bool store_on_host = can_map_host && max_gpu_image_bytes > 0 && !m.image_data_on_gpu &&
+			m.image_type == EImageDataType::Byte && sharpen_amount == 0.f &&
+			(gpu_image_bytes_used + img_bytes > max_gpu_image_bytes);
+		if (store_on_host) {
+			++n_host_staged;
+			host_image_bytes_used += img_bytes;
+		} else {
+			gpu_image_bytes_used += img_bytes;
+		}
+		result.set_training_image(i, m.res, m.pixels, m.depth_pixels, m.depth_scale * result.scale, m.image_data_on_gpu, m.image_type, EDepthDataType::UShort, sharpen_amount, m.white_transparent, m.black_transparent, m.mask_color, m.rays, store_on_host);
 		CUDA_CHECK_THROW(cudaDeviceSynchronize());
-	}
-	CUDA_CHECK_THROW(cudaDeviceSynchronize());
-	// free memory
-	for (uint32_t i = 0; i < result.n_images; ++i) {
 		if (images[i].image_data_on_gpu) {
 			CUDA_CHECK_THROW(cudaFree(images[i].pixels));
 		} else {
 			free(images[i].pixels);
 		}
+		images[i].pixels = nullptr;
 		free(images[i].rays);
+		images[i].rays = nullptr;
 		free(images[i].depth_pixels);
+		images[i].depth_pixels = nullptr;
+	}
+	if (n_host_staged > 0) {
+		tlog::info() << "Host-staged " << n_host_staged << " of " << result.n_images << " images ("
+			<< (host_image_bytes_used / (1024 * 1024)) << " MiB) in mapped pinned memory; "
+			<< (gpu_image_bytes_used / (1024 * 1024)) << " MiB on GPU.";
 	}
 	return result;
 }
 
-void NerfDataset::set_training_image(int frame_idx, const ivec2& image_resolution, const void* pixels, const void* depth_pixels, float depth_scale, bool image_data_on_gpu, EImageDataType image_type, EDepthDataType depth_type, float sharpen_amount, bool white_transparent, bool black_transparent, uint32_t mask_color, const Ray *rays) {
+void NerfDataset::set_training_image(int frame_idx, const ivec2& image_resolution, const void* pixels, const void* depth_pixels, float depth_scale, bool image_data_on_gpu, EImageDataType image_type, EDepthDataType depth_type, float sharpen_amount, bool white_transparent, bool black_transparent, uint32_t mask_color, const Ray *rays, bool store_on_host) {
 	if (frame_idx < 0 || frame_idx >= n_images) {
 		throw std::runtime_error{"NerfDataset::set_training_image: invalid frame index"};
 	}
@@ -749,32 +778,68 @@ void NerfDataset::set_training_image(int frame_idx, const ivec2& image_resolutio
 	size_t n_pixels = product(image_resolution);
 	size_t img_size = n_pixels * 4; // 4 channels
 	size_t image_type_stride = image_type_size(image_type);
-	// copy to gpu if we need to do a conversion
+	void* dst = nullptr;
 	GPUMemory<uint8_t> images_data_gpu_tmp;
 	GPUMemory<uint8_t> depth_tmp;
-	if (!image_data_on_gpu && image_type == EImageDataType::Byte) {
-		images_data_gpu_tmp.resize(img_size * image_type_stride);
-		images_data_gpu_tmp.copy_from_host((uint8_t*)pixels);
-		pixels = images_data_gpu_tmp.data();
 
-		if (depth_pixels) {
-			depth_tmp.resize(n_pixels * depth_type_size(depth_type));
-			depth_tmp.copy_from_host((uint8_t*)depth_pixels);
-			depth_pixels = depth_tmp.data();
+	if (store_on_host && !image_data_on_gpu && image_type == EImageDataType::Byte && sharpen_amount == 0.f) {
+		if (host_pixelmemory.size() < n_images) {
+			host_pixelmemory.resize(n_images);
+		}
+		pixelmemory[frame_idx].free_memory();
+		host_pixelmemory[frame_idx].resize(img_size);
+		uint8_t* host_dst = host_pixelmemory[frame_idx].host_data();
+		const uint8_t* src = (const uint8_t*)pixels;
+		if (!white_transparent && !black_transparent && mask_color == 0) {
+			std::memcpy(host_dst, src, img_size);
+		} else {
+			for (size_t p = 0; p < n_pixels; ++p) {
+				uint8_t rgba[4];
+				std::memcpy(rgba, src + p * 4, 4);
+				if (white_transparent && rgba[0] == 255 && rgba[1] == 255 && rgba[2] == 255) {
+					rgba[3] = 0;
+				}
+				if (black_transparent && rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 0) {
+					rgba[3] = 0;
+				}
+				uint32_t packed = 0;
+				std::memcpy(&packed, rgba, 4);
+				if (mask_color != 0 && mask_color == packed) {
+					rgba[0] = 0xFF; rgba[1] = 0x00; rgba[2] = 0xFF; rgba[3] = 0x00;
+				}
+				std::memcpy(host_dst + p * 4, rgba, 4);
+			}
+		}
+		dst = host_pixelmemory[frame_idx].data();
+	} else {
+		if (frame_idx < (int)host_pixelmemory.size()) {
+			host_pixelmemory[frame_idx].free_memory();
+		}
+		// copy to gpu if we need to do a conversion
+		if (!image_data_on_gpu && image_type == EImageDataType::Byte) {
+			images_data_gpu_tmp.resize(img_size * image_type_stride);
+			images_data_gpu_tmp.copy_from_host((uint8_t*)pixels);
+			pixels = images_data_gpu_tmp.data();
+
+			if (depth_pixels) {
+				depth_tmp.resize(n_pixels * depth_type_size(depth_type));
+				depth_tmp.copy_from_host((uint8_t*)depth_pixels);
+				depth_pixels = depth_tmp.data();
+			}
+
+			image_data_on_gpu = true;
 		}
 
-		image_data_on_gpu = true;
-	}
+		// copy or convert the pixels
+		pixelmemory[frame_idx].resize(img_size * image_type_size(image_type));
+		dst = pixelmemory[frame_idx].data();
 
-	// copy or convert the pixels
-	pixelmemory[frame_idx].resize(img_size * image_type_size(image_type));
-	void* dst = pixelmemory[frame_idx].data();
-
-	switch (image_type) {
-		default: throw std::runtime_error{"unknown image type in set_training_image"};
-		case EImageDataType::Byte: linear_kernel(convert_rgba32, 0, nullptr, n_pixels, (uint8_t*)pixels, (uint8_t*)dst, white_transparent, black_transparent, mask_color); break;
-		case EImageDataType::Half: // fallthrough is intended
-		case EImageDataType::Float: CUDA_CHECK_THROW(cudaMemcpy(dst, pixels, img_size * image_type_size(image_type), image_data_on_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice)); break;
+		switch (image_type) {
+			default: throw std::runtime_error{"unknown image type in set_training_image"};
+			case EImageDataType::Byte: linear_kernel(convert_rgba32, 0, nullptr, n_pixels, (uint8_t*)pixels, (uint8_t*)dst, white_transparent, black_transparent, mask_color); break;
+			case EImageDataType::Half: // fallthrough is intended
+			case EImageDataType::Float: CUDA_CHECK_THROW(cudaMemcpy(dst, pixels, img_size * image_type_size(image_type), image_data_on_gpu ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice)); break;
+		}
 	}
 
 	// copy over depths if provided
@@ -830,9 +895,10 @@ void NerfDataset::set_training_image(int frame_idx, const ivec2& image_resolutio
 		compute_sharpness<<<blocks, threads, 0, nullptr>>>(sharpness_resolution, image_resolution, 1, dst, image_type, sharpness_data.data() + sharpness_resolution.x * sharpness_resolution.y * (size_t)frame_idx);
 	}
 
-	metadata[frame_idx].pixels = pixelmemory[frame_idx].data();
+	metadata[frame_idx].pixels = dst;
 	metadata[frame_idx].depth = depthmemory[frame_idx].data();
 	metadata[frame_idx].resolution = image_resolution;
+	metadata[frame_idx].depth_resolution = depthmemory[frame_idx].size() > 0 ? image_resolution : ivec2(0);
 	metadata[frame_idx].image_data_type = image_type;
 	if (rays) {
 		raymemory[frame_idx].resize(n_pixels);
@@ -842,6 +908,31 @@ void NerfDataset::set_training_image(int frame_idx, const ivec2& image_resolutio
 	}
 	metadata[frame_idx].rays = raymemory[frame_idx].data();
 	update_metadata(frame_idx, frame_idx + 1);
+}
+
+void NerfDataset::free_training_data() {
+	for (auto& mem : pixelmemory) {
+		mem.free_memory();
+	}
+	for (auto& mem : host_pixelmemory) {
+		mem.free_memory();
+	}
+	for (auto& mem : depthmemory) {
+		mem.free_memory();
+	}
+	for (auto& mem : raymemory) {
+		mem.free_memory();
+	}
+	sharpness_data.free_memory();
+	for (auto& m : metadata) {
+		m.pixels = nullptr;
+		m.depth = nullptr;
+		m.depth_resolution = ivec2(0);
+		m.rays = nullptr;
+	}
+	if (!metadata.empty()) {
+		update_metadata();
+	}
 }
 
 void NerfDataset::update_metadata(int first, int last) {

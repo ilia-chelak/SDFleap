@@ -771,35 +771,42 @@ void compute_mesh_opt_gradients(
 	);
 }
 
-void marching_cubes_gpu(cudaStream_t stream, BoundingBox render_aabb, mat3 render_aabb_to_local, ivec3 res_3d, float thresh, const GPUMemory<float>& density, GPUMemory<vec3>& verts_out, GPUMemory<uint32_t>& indices_out) {
+void marching_cubes_gpu(cudaStream_t stream, BoundingBox render_aabb, mat3 render_aabb_to_local, ivec3 res_3d, float thresh, const GPUMemory<float>& density, GPUMemory<vec3>& verts_out, GPUMemory<uint32_t>& indices_out, bool pad_verts) {
 	GPUMemory<uint32_t> counters;
 
 	counters.enlarge(4);
-	counters.memset(0);
-
-	size_t n_bytes = res_3d.x * (size_t)res_3d.y * res_3d.z * 3 * sizeof(int);
-	auto workspace = allocate_workspace(stream, n_bytes);
-	CUDA_CHECK_THROW(cudaMemsetAsync(workspace.data(), -1, n_bytes, stream));
-
-	int* vertex_grid = (int*)workspace.data();
+	CUDA_CHECK_THROW(cudaMemsetAsync(counters.data(), 0, counters.get_bytes(), stream));
 
 	const dim3 threads = { 4, 4, 4 };
 	const dim3 blocks = { div_round_up((uint32_t)res_3d.x, threads.x), div_round_up((uint32_t)res_3d.y, threads.y), div_round_up((uint32_t)res_3d.z, threads.z) };
-	// count only
-	gen_vertices<<<blocks, threads, 0>>>(render_aabb, render_aabb_to_local, res_3d, density.data(), nullptr, nullptr, thresh, counters.data());
-	gen_faces<<<blocks, threads, 0>>>(res_3d, density.data(), nullptr, nullptr, thresh, counters.data());
-	std::vector<uint32_t> cpucounters; cpucounters.resize(4);
-	counters.copy_to_host(cpucounters);
+	// count only before allocating the 3 * res^3 vertex index grid so empty tiles skip it completely
+	gen_vertices<<<blocks, threads, 0, stream>>>(render_aabb, render_aabb_to_local, res_3d, density.data(), nullptr, nullptr, thresh, counters.data());
+	gen_faces<<<blocks, threads, 0, stream>>>(res_3d, density.data(), nullptr, nullptr, thresh, counters.data());
+	std::vector<uint32_t> cpucounters(4);
+	CUDA_CHECK_THROW(cudaMemcpyAsync(cpucounters.data(), counters.data(), counters.get_bytes(), cudaMemcpyDeviceToHost, stream));
+	CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
 	tlog::info() << "#vertices=" << cpucounters[0] << " #triangles=" << (cpucounters[1]/3);
 
-	uint32_t n_verts = next_multiple(cpucounters[0], BATCH_SIZE_GRANULARITY); // round for later nn stuff
+	if (cpucounters[0] == 0 || cpucounters[1] == 0) {
+		verts_out.resize(0);
+		indices_out.resize(0);
+		return;
+	}
+
+	size_t n_grid = res_3d.x * (size_t)res_3d.y * res_3d.z * 3;
+	// Local allocation so marching cubes never permanently grows the stream GPUMemoryArena.
+	GPUMemory<int> vertex_grid(n_grid);
+	CUDA_CHECK_THROW(cudaMemsetAsync(vertex_grid.data(), -1, vertex_grid.get_bytes(), stream));
+
+	uint32_t n_verts = pad_verts ? next_multiple(cpucounters[0], BATCH_SIZE_GRANULARITY) : cpucounters[0];
 	verts_out.resize(n_verts);
-	verts_out.memset(0);
+	CUDA_CHECK_THROW(cudaMemsetAsync(verts_out.data(), 0, verts_out.get_bytes(), stream));
 	indices_out.resize(cpucounters[1]);
 
 	// actually generate verts
-	gen_vertices<<<blocks, threads, 0>>>(render_aabb, render_aabb_to_local, res_3d, density.data(), vertex_grid, verts_out.data(), thresh, counters.data()+2);
-	gen_faces<<<blocks, threads, 0>>>(res_3d, density.data(), vertex_grid, indices_out.data(), thresh, counters.data()+2);
+	gen_vertices<<<blocks, threads, 0, stream>>>(render_aabb, render_aabb_to_local, res_3d, density.data(), vertex_grid.data(), verts_out.data(), thresh, counters.data()+2);
+	gen_faces<<<blocks, threads, 0, stream>>>(res_3d, density.data(), vertex_grid.data(), indices_out.data(), thresh, counters.data()+2);
+	CUDA_CHECK_THROW(cudaStreamSynchronize(stream));
 }
 
 void save_mesh(

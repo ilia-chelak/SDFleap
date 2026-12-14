@@ -34,15 +34,16 @@ def check_build():
 check_build()
 
 import pyngp as ngp  # noqa: E402
-from config import load_config  # noqa: E402
+from config import VRAM_MODES, format_vram_mode, load_config, resolve_vram_mode  # noqa: E402
 from dense_init.da3 import read_map  # noqa: E402
 from eval_dtu.mesh_to_idr import to_raw_frame  # noqa: E402
-from mesh_extract import marching_cubes_mesh  # noqa: E402
+from mesh_extract import block_size_for_mode, marching_cubes_mesh  # noqa: E402
 from mesh_init import CYCLE, load_init_mesh, to_ngp  # noqa: E402
 from nerf_frame import UNCYCLE, load_colmap_sparse  # noqa: E402
 
 RENDER_SPP = 1
 PRETRAIN_MESH_RES = 512
+LOW_VRAM_MAX_GPU_IMAGE_BYTES = 3 * 1024 ** 3  # 3 GiB GPU image budget in low-VRAM mode; overflow uses mapped pinned host RAM
 
 
 def parse_args():
@@ -50,6 +51,8 @@ def parse_args():
 	p.add_argument("--scene", required=True, help="Prepared scene directory holding transforms.json.")
 	p.add_argument("--config", required=True, help="Config JSON (e.g. configs/object_womask.json, configs/skoltech3d.json).")
 	p.add_argument("--out", required=True, help="Output run directory.")
+	p.add_argument("--vram-mode", choices=VRAM_MODES, default=None,
+	               help="VRAM budget mode: 'auto' (low on <=16 GB GPUs, full on >16 GB), 'low' (12 GB), or 'full'. Overrides config.")
 	return p.parse_args()
 
 
@@ -86,9 +89,9 @@ def pretrain(tb, scene, init_mode, inside_out, cloud=None):
 
 
 def load_da3_depth(tb, scene):
-	"""Load DA3 z-depths as network-unit depth targets aligned to C++'s natural-sorted dataset.paths."""
+	"""Load native-resolution DA3 z-depths as network-unit depth targets aligned to C++'s natural-sorted dataset.paths."""
 	meta = json.loads((scene / "transforms.json").read_text())
-	c, r, s, H, W = np.array(meta["dense_center"]), meta["dense_radius"], meta["scale"], meta["h"], meta["w"]
+	c, r, s = np.array(meta["dense_center"]), meta["dense_radius"], meta["scale"]
 	ws = scene / "da3_colmap_workspace"
 	views = load_colmap_sparse(str(ws))
 	by_name = {Path(n).name: n for n in views}
@@ -112,9 +115,7 @@ def load_da3_depth(tb, scene):
 		X = np.stack(((ii - K[0, 2]) / K[0, 0] * z, (jj - K[1, 2]) / K[1, 1] * z, z), -1)
 		Xw = (X - views[name]["t"]) @ views[name]["R"]
 		z = np.where((z > 0) & (np.abs(Xw - c).max(-1) <= r), z * s / r, 0)
-		rows = ((np.arange(H) + 0.5) * h / H).astype(int)
-		cols = ((np.arange(W) + 0.5) * w / W).astype(int)
-		tb.nerf.training.set_depth(i, np.ascontiguousarray(z[rows][:, cols], np.float32))
+		tb.nerf.training.set_depth(i, np.ascontiguousarray(z, np.float32))
 
 
 def rgb_stage(tb, steps):
@@ -159,8 +160,8 @@ def main_loop(tb, steps, depth_decay=None):
 			print(f"main_step={step + 1} loss={tb.loss:.8f} inv_s={tb.neus_inv_s():.1f} fd_offset={tb.fd_offset():.3g}", flush=True)
 
 
-def export_raw_mesh(tb, res, meta, out_path):
-	mesh = marching_cubes_mesh(tb, res)
+def export_raw_mesh(tb, res, meta, out_path, block=None):
+	mesh = marching_cubes_mesh(tb, res, block=block)
 	mesh.vertices = to_raw_frame(mesh.vertices, np.array(meta["dense_center"]), meta["dense_radius"])
 	mesh.export(str(out_path))
 
@@ -171,6 +172,11 @@ def main():
 	out.mkdir(parents=True, exist_ok=True)
 
 	cfg = load_config(args.config)
+	requested_vram = args.vram_mode if args.vram_mode is not None else cfg.get("vram_mode", "auto")
+	vram_mode = resolve_vram_mode(args.vram_mode, cfg)
+	mc_block = block_size_for_mode(vram_mode)
+	print(f"[train] {format_vram_mode(vram_mode, requested_vram)} mc_block={mc_block}", flush=True)
+
 	train_cfg = cfg.get("train", {})
 	init_mode = train_cfg.get("init", "mesh")
 	inside_out = bool(train_cfg.get("inside_out", False))
@@ -179,7 +185,7 @@ def main():
 	rgb_steps = int(train_cfg.get("rgb_steps", 2000))
 	mesh_res = int(train_cfg.get("mesh_res", 2048))
 
-	network = {k: v for k, v in cfg.items() if k not in ("prepare", "train", "cull")}
+	network = {k: v for k, v in cfg.items() if k not in ("prepare", "train", "cull", "vram_mode")}
 	if train_cfg.get("appearance_embeddings", False):
 		network.setdefault("n_latent_dims", 8)
 	else:
@@ -193,6 +199,7 @@ def main():
 		bg_pretrain_steps = 0
 
 	tb = ngp.Testbed(ngp.TestbedMode.Nerf)
+	tb.nerf.training.max_gpu_image_bytes = LOW_VRAM_MAX_GPU_IMAGE_BYTES if vram_mode == "low" else 0
 	tb.load_training_data(str(scene))
 	meta = json.loads((scene / "transforms.json").read_text())
 	size = (int(meta["w"]), int(meta["h"]))
@@ -219,7 +226,8 @@ def main():
 		bg_loss = tb.pretrain_background(bg_pretrain_steps)
 		print(f"bg_pretrain_seconds={time.time() - bg_started:.3f} loss={bg_loss:.8f}", flush=True)
 
-	export_raw_mesh(tb, PRETRAIN_MESH_RES, meta, out / "mesh_pretrain.ply")
+	export_raw_mesh(tb, PRETRAIN_MESH_RES, meta, out / "mesh_pretrain.ply", block=mc_block)
+	ngp.free_temporary_memory()
 
 	rgb_started = time.time()
 	if rgb_steps > 0:
@@ -236,6 +244,7 @@ def main():
 			"scene": str(scene),
 			"scene_name": meta.get("scene_name"),
 			"config": str(Path(args.config).resolve()),
+			"vram_mode": vram_mode,
 			"w": size[0],
 			"h": size[1],
 			"init": init_mode,
@@ -253,6 +262,8 @@ def main():
 	print(f"main_seconds={main_seconds:.3f} loss={tb.loss:.8f}", flush=True)
 
 	tb.save_snapshot(str(out / "final.msgpack"), False, False)
+	# Training is finished; release images, depth maps, error maps, and temporary arenas before rendering/MC.
+	tb.free_training_data()
 
 	tb.snap_to_pixel_centers = True
 	n_views = len(meta["frames"])
@@ -265,8 +276,9 @@ def main():
 		tb.render_mode = ngp.RenderMode.Shade
 		save_image(out / f"rgb_view{view}.png", tb.render(*size, RENDER_SPP, False))
 
+	ngp.free_temporary_memory()
 	mesh_started = time.time()
-	export_raw_mesh(tb, mesh_res, meta, out / "mesh.ply")
+	export_raw_mesh(tb, mesh_res, meta, out / "mesh.ply", block=mc_block)
 	mesh_seconds = time.time() - mesh_started
 	print(f"mesh_seconds={mesh_seconds:.3f}", flush=True)
 	print(f"total_seconds={time.time() - started:.3f}", flush=True)

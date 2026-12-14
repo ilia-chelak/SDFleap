@@ -73,14 +73,16 @@ void Testbed::Nerf::Training::set_image(int frame_idx, pybind11::array_t<float> 
 }
 
 void Testbed::Nerf::Training::set_depth(int frame_idx, pybind11::array_t<float> depth) {
-	py::buffer_info buf = depth.request();
-	const ivec2 res = dataset.metadata.at(frame_idx).resolution;
-	if (buf.ndim != 2 || buf.shape[0] != res.y || buf.shape[1] != res.x) {
-		throw std::runtime_error{"depth must be (H,W) at the training image resolution"};
+	auto contiguous = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(depth);
+	py::buffer_info buf = contiguous.request();
+	if (buf.ndim != 2 || buf.shape[0] <= 0 || buf.shape[1] <= 0) {
+		throw std::runtime_error{"depth must be a non-empty 2D (H,W) float32 array"};
 	}
-	dataset.depthmemory[frame_idx].resize(product(res));
+	const ivec2 depth_res = {(int)buf.shape[1], (int)buf.shape[0]};
+	dataset.depthmemory[frame_idx].resize((size_t)depth_res.x * (size_t)depth_res.y);
 	dataset.depthmemory[frame_idx].copy_from_host((const float*)buf.ptr);
 	dataset.metadata[frame_idx].depth = dataset.depthmemory[frame_idx].data();
+	dataset.metadata[frame_idx].depth_resolution = depth_res;
 	dataset.update_metadata(frame_idx, frame_idx + 1);
 }
 
@@ -124,31 +126,42 @@ void Testbed::override_sdf_training_data(py::array_t<float> points, py::array_t<
 	m_sdf.training.generate_sdf_data_online = false;
 }
 
-pybind11::dict Testbed::compute_marching_cubes_mesh(ivec3 res3d, BoundingBox aabb, float thresh) {
+pybind11::dict Testbed::compute_marching_cubes_mesh(ivec3 res3d, BoundingBox aabb, float thresh, bool geometry_only) {
 	mat3 render_aabb_to_local = mat3::identity();
 	if (aabb.is_empty()) {
 		aabb = m_testbed_mode == ETestbedMode::Nerf ? m_render_aabb : m_aabb;
 		render_aabb_to_local = m_render_aabb_to_local;
 	}
 
-	marching_cubes(res3d, aabb, render_aabb_to_local, thresh);
+	marching_cubes(res3d, aabb, render_aabb_to_local, thresh, geometry_only);
 
 	py::array_t<float> cpuverts({(int)m_mesh.verts.size(), 3});
 	py::array_t<float> cpunormals({(int)m_mesh.vert_normals.size(), 3});
 	py::array_t<float> cpucolors({(int)m_mesh.vert_colors.size(), 3});
 	py::array_t<int> cpuindices({(int)m_mesh.indices.size() / 3, 3});
-	CUDA_CHECK_THROW(cudaMemcpy(cpuverts.request().ptr, m_mesh.verts.data(), m_mesh.verts.size() * 3 * sizeof(float), cudaMemcpyDeviceToHost));
-	CUDA_CHECK_THROW(cudaMemcpy(
-		cpunormals.request().ptr, m_mesh.vert_normals.data(), m_mesh.vert_normals.size() * 3 * sizeof(float), cudaMemcpyDeviceToHost
-	));
-	CUDA_CHECK_THROW(
-		cudaMemcpy(cpucolors.request().ptr, m_mesh.vert_colors.data(), m_mesh.vert_colors.size() * 3 * sizeof(float), cudaMemcpyDeviceToHost)
-	);
-	CUDA_CHECK_THROW(cudaMemcpy(cpuindices.request().ptr, m_mesh.indices.data(), m_mesh.indices.size() * sizeof(int), cudaMemcpyDeviceToHost));
+	if (m_mesh.verts.size() > 0) {
+		CUDA_CHECK_THROW(cudaMemcpy(cpuverts.request().ptr, m_mesh.verts.data(), m_mesh.verts.size() * 3 * sizeof(float), cudaMemcpyDeviceToHost));
+	}
+	if (m_mesh.vert_normals.size() > 0) {
+		CUDA_CHECK_THROW(cudaMemcpy(
+			cpunormals.request().ptr, m_mesh.vert_normals.data(), m_mesh.vert_normals.size() * 3 * sizeof(float), cudaMemcpyDeviceToHost
+		));
+		vec3* ns = (vec3*)cpunormals.request().ptr;
+		for (size_t i = 0; i < m_mesh.vert_normals.size(); ++i) {
+			ns[i] = normalize(ns[i]);
+		}
+	}
+	if (m_mesh.vert_colors.size() > 0) {
+		CUDA_CHECK_THROW(
+			cudaMemcpy(cpucolors.request().ptr, m_mesh.vert_colors.data(), m_mesh.vert_colors.size() * 3 * sizeof(float), cudaMemcpyDeviceToHost)
+		);
+	}
+	if (m_mesh.indices.size() > 0) {
+		CUDA_CHECK_THROW(cudaMemcpy(cpuindices.request().ptr, m_mesh.indices.data(), m_mesh.indices.size() * sizeof(int), cudaMemcpyDeviceToHost));
+	}
 
-	vec3* ns = (vec3*)cpunormals.request().ptr;
-	for (size_t i = 0; i < m_mesh.vert_normals.size(); ++i) {
-		ns[i] = normalize(ns[i]);
+	if (geometry_only) {
+		m_mesh.clear();
 	}
 
 	return py::dict(py::arg("V") = cpuverts, py::arg("N") = cpunormals, py::arg("C") = cpucolors, py::arg("F") = cpuindices);
@@ -787,10 +800,17 @@ PYBIND11_MODULE(pyngp, m) {
 			py::arg("resolution") = ivec3(256),
 			py::arg("aabb") = BoundingBox{},
 			py::arg("thresh") = std::numeric_limits<float>::max(),
+			py::arg("geometry_only") = false,
 			"Compute a marching cubes mesh from the current SDF or NeRF model. "
 			"Returns a python dict with numpy arrays V (vertices), N (vertex normals), C (vertex colors), and F (triangular faces). "
 			"`thresh` is the density threshold; use 0 for SDF; 2.5 works well for NeRF. "
+			"If `geometry_only` is true, skips normals/colors/optimizer setup and clears GPU mesh buffers after copying V and F. "
 			"If the aabb parameter specifies an inside-out (\"empty\") box (default), the current render_aabb bounding box is used."
+		)
+		.def(
+			"free_training_data",
+			&Testbed::free_training_data,
+			"Free GPU/pinned training images, depth maps, error maps, mesh buffers, and temporary workspace arenas while keeping trained model weights and camera metadata for rendering or mesh extraction."
 		)
 		// Interesting members.
 		.def_readwrite("dynamic_res", &Testbed::m_dynamic_res)
@@ -958,6 +978,7 @@ PYBIND11_MODULE(pyngp, m) {
 	py::class_<Testbed::Nerf::Training>(nerf, "Training")
 		.def_readwrite("random_bg_color", &Testbed::Nerf::Training::random_bg_color)
 		.def_readwrite("n_images_for_training", &Testbed::Nerf::Training::n_images_for_training)
+		.def_readwrite("max_gpu_image_bytes", &Testbed::Nerf::Training::max_gpu_image_bytes)
 		.def_readwrite("linear_colors", &Testbed::Nerf::Training::linear_colors)
 		.def_readwrite("loss_type", &Testbed::Nerf::Training::loss_type)
 		.def_readwrite("depth_loss_type", &Testbed::Nerf::Training::depth_loss_type)
