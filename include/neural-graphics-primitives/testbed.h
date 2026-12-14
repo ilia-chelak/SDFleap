@@ -482,7 +482,7 @@ public:
 		uint32_t measured_batch_size_before_compaction = 0;
 
 		void prepare_for_training_steps(cudaStream_t stream);
-		float update_after_training(uint32_t target_batch_size, bool get_loss_scalar, bool use_background, uint32_t n_samples_bg, cudaStream_t stream);
+		float update_after_training(uint32_t target_batch_size, bool get_loss_scalar, bool use_background, uint32_t n_samples_bg, cudaStream_t stream, uint32_t counter_cpu, uint32_t compacted_counter_cpu);
 	};
 
 	void train_nerf(uint32_t target_batch_size, bool get_loss_scalar, cudaStream_t stream);
@@ -522,6 +522,7 @@ public:
 	void optimise_mesh_step(uint32_t N_STEPS);
 	void compute_mesh_vertex_colors();
 	GPUMemory<float> get_density_on_grid(ivec3 res3d, const BoundingBox& aabb, const mat3& render_aabb_to_local); // network version (nerf or sdf)
+	void fill_density_on_grid(GPUMemory<float>& density, ivec3 res3d, const BoundingBox& aabb, const mat3& render_aabb_to_local, bool acquire_jit_guard = true);
 	GPUMemory<float> get_sdf_gt_on_grid(ivec3 res3d, const BoundingBox& aabb, const mat3& render_aabb_to_local); // sdf gt version (sdf only)
 	GPUMemory<vec4> get_rgba_on_grid(ivec3 res3d, vec3 ray_dir, bool voxel_centers, float depth, bool sdf_as_alpha = false);
 	int marching_cubes(ivec3 res3d, const BoundingBox& render_aabb, const mat3& render_aabb_to_local, float thresh, bool geometry_only = false);
@@ -537,6 +538,7 @@ public:
 #ifdef NGP_PYTHON
 	pybind11::dict
 		compute_marching_cubes_mesh(ivec3 res3d = ivec3(128), BoundingBox aabb = BoundingBox{vec3(0.0f), vec3(1.0f)}, float thresh = 2.5f, bool geometry_only = false);
+	pybind11::dict compute_tiled_marching_cubes_mesh(int res, int block, float thresh = 0.0f);
 	std::pair<pybind11::array_t<float>, pybind11::array_t<float>>
 		render_to_cpu(int width, int height, int spp, bool linear, float start_t, float end_t, float fps, float shutter_fraction);
 	pybind11::array_t<float>
@@ -867,6 +869,20 @@ public:
 
 			AdamOptimizer<float> variance_opt;
 			GPUMemory<float> variance_gradient_gpu;
+			struct StepReadback {
+				uint32_t numsteps = 0;
+				uint32_t numsteps_compacted = 0;
+				float variance_gradient = 0.0f;
+				uint32_t bg_active_rays = 0;
+			};
+			struct PinnedHostDeleter {
+				void operator()(StepReadback* p) const {
+					if (p) {
+						cudaFreeHost(p);
+					}
+				}
+			};
+			std::unique_ptr<StepReadback, PinnedHostDeleter> step_readback_pinned;
 
 			uint32_t pretrain_steps;
 			uint32_t pretrain_mesh_batch_size;
@@ -1139,6 +1155,9 @@ public:
 
 	bool m_train_encoding = true;
 	bool m_train_network = true;
+	const Optimizer<network_precision_t>* m_optimizer_flags_synced_for = nullptr;
+	bool m_train_encoding_synced = true;
+	bool m_train_network_synced = true;
 
 	class CudaDevice {
 	public:

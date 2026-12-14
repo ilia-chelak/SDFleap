@@ -4551,14 +4551,19 @@ void Testbed::train(uint32_t batch_size) {
 		CUDA_CHECK_THROW(cudaStreamSynchronize(m_stream.get()));
 	}
 
-	// Find leaf optimizer and update its settings
-	json* leaf_optimizer_config = &m_network_config["optimizer"];
-	while (leaf_optimizer_config->contains("nested")) {
-		leaf_optimizer_config = &(*leaf_optimizer_config)["nested"];
+	// Only push optimizer train flags when they or the optimizer instance changed.
+	if (m_optimizer_flags_synced_for != m_optimizer.get() || m_train_network_synced != m_train_network || m_train_encoding_synced != m_train_encoding) {
+		json* leaf_optimizer_config = &m_network_config["optimizer"];
+		while (leaf_optimizer_config->contains("nested")) {
+			leaf_optimizer_config = &(*leaf_optimizer_config)["nested"];
+		}
+		(*leaf_optimizer_config)["optimize_matrix_params"] = m_train_network;
+		(*leaf_optimizer_config)["optimize_non_matrix_params"] = m_train_encoding;
+		m_optimizer->update_hyperparams(m_network_config["optimizer"]);
+		m_optimizer_flags_synced_for = m_optimizer.get();
+		m_train_network_synced = m_train_network;
+		m_train_encoding_synced = m_train_encoding;
 	}
-	(*leaf_optimizer_config)["optimize_matrix_params"] = m_train_network;
-	(*leaf_optimizer_config)["optimize_non_matrix_params"] = m_train_encoding;
-	m_optimizer->update_hyperparams(m_network_config["optimizer"]);
 
 	bool get_loss_scalar = m_training_step % 16 == 0;
 

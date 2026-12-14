@@ -147,6 +147,96 @@ __device__ void threadblock_load_input_static(__half* __restrict__ act_shmem, co
 	}
 }
 
+template <uint32_t WIDTH, uint32_t N_ITERS>
+__device__ void threadblock_input_layer_backward(
+	__half* __restrict__ act_shmem,
+	const __half* __restrict__ weights_first_layer,
+	__half* __restrict__ dL_dinput,
+	const uint32_t elem_idx_base,
+	const uint32_t in_width,
+	const uint32_t dL_dinput_stride,
+	const bool dL_dinput_rm
+) {
+	constexpr uint32_t SKEW = WIDTH % 16 == 0 ? 8 : 0;
+	constexpr uint32_t N_BLOCKS = WIDTH / 16;
+	constexpr uint32_t ELEMS = 16 * N_ITERS;
+
+	using namespace nvcuda;
+
+	const uint32_t li = threadIdx.x;
+	const uint32_t wi = threadIdx.y;
+	const uint32_t tid = li + wi * 32;
+	const uint32_t in_blocks = in_width / 16;
+	const uint32_t warps_per_col = (in_blocks <= 2 && N_BLOCKS >= in_blocks) ? (N_BLOCKS / in_blocks) : 1u;
+	const uint32_t col_block = wi / warps_per_col;
+	const uint32_t sub_warp = wi % warps_per_col;
+	const uint32_t iters_per_warp = N_ITERS / warps_per_col;
+	const uint32_t l_begin = sub_warp * iters_per_warp;
+	const bool active_warp = col_block < in_blocks;
+
+	wmma::fragment<wmma::accumulator, 16, 16, 16, __half> result_frag[N_ITERS];
+
+	__syncthreads();
+
+	if (active_warp) {
+		wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> act_frag;
+		wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> weights_frag[N_BLOCKS];
+
+		TCNN_PRAGMA_UNROLL
+		for (uint32_t i = 0; i < N_BLOCKS; ++i) {
+			wmma::load_matrix_sync(weights_frag[i], weights_first_layer + 16 * i * in_width + 16 * col_block, in_width);
+		}
+
+		for (uint32_t li_idx = 0; li_idx < iters_per_warp; ++li_idx) {
+			const uint32_t l = l_begin + li_idx;
+			wmma::fill_fragment(result_frag[li_idx], (__half)0.0f);
+			TCNN_PRAGMA_UNROLL
+			for (uint32_t i = 0; i < N_BLOCKS; ++i) {
+				wmma::load_matrix_sync(act_frag, act_shmem + 16 * i + (16 * l) * (WIDTH + SKEW), WIDTH + SKEW);
+				wmma::mma_sync(result_frag[li_idx], act_frag, weights_frag[i], result_frag[li_idx]);
+			}
+		}
+	}
+
+	__syncthreads();
+
+	if (dL_dinput_rm) {
+		constexpr uint32_t RM_LD = ELEMS + 8;
+		if (active_warp) {
+			for (uint32_t li_idx = 0; li_idx < iters_per_warp; ++li_idx) {
+				const uint32_t l = l_begin + li_idx;
+				wmma::store_matrix_sync(act_shmem + (16 * col_block) * RM_LD + 16 * l, result_frag[li_idx], RM_LD, wmma::mem_col_major);
+			}
+		}
+		__syncthreads();
+
+		constexpr uint32_t ROW_INT4 = ELEMS / 8;
+		const uint32_t total_int4 = in_width * ROW_INT4;
+		for (uint32_t idx = tid; idx < total_int4; idx += 32 * N_BLOCKS) {
+			const uint32_t r = idx / ROW_INT4;
+			const uint32_t c8 = idx - r * ROW_INT4;
+			*(int4*)&dL_dinput[(size_t)r * dL_dinput_stride + elem_idx_base + c8 * 8] = *(const int4*)&act_shmem[r * RM_LD + c8 * 8];
+		}
+	} else {
+		const uint32_t CM_LD = in_width + 8;
+		if (active_warp) {
+			for (uint32_t li_idx = 0; li_idx < iters_per_warp; ++li_idx) {
+				const uint32_t l = l_begin + li_idx;
+				wmma::store_matrix_sync(act_shmem + (16 * l) * CM_LD + 16 * col_block, result_frag[li_idx], CM_LD, wmma::mem_row_major);
+			}
+		}
+		__syncthreads();
+
+		const uint32_t row_int4 = in_width / 8;
+		const uint32_t total_int4 = ELEMS * row_int4;
+		for (uint32_t idx = tid; idx < total_int4; idx += 32 * N_BLOCKS) {
+			const uint32_t r = idx / row_int4;
+			const uint32_t c8 = idx - r * row_int4;
+			*(int4*)&dL_dinput[(size_t)(elem_idx_base + r) * dL_dinput_stride + c8 * 8] = *(const int4*)&act_shmem[r * CM_LD + c8 * 8];
+		}
+	}
+}
+
 template <uint32_t WIDTH, uint32_t N_ITERS, Activation ACTIVATION, typename OUTPUT_LAYOUT>
 __global__ void kernel_mlp_fused_backward(
 	const __half* __restrict__ dL_doutput,
@@ -158,7 +248,10 @@ __global__ void kernel_mlp_fused_backward(
 	const uint32_t output_stride,
 	const uint32_t batch_size,
 	const uint32_t out_width,
-	const uint32_t n_hidden_matmuls
+	const uint32_t n_hidden_matmuls,
+	const uint32_t dL_dinput_width,
+	const uint32_t dL_dinput_stride,
+	const bool dL_dinput_rm
 ) {
 	// `dL_doutput` points to the input matrix of the backward pass, i.e. the loss gradients. Assumed to be 16 neurons wide.
 	// `weights` points to the weight matrices (contiguous in memory).
@@ -249,12 +342,13 @@ __global__ void kernel_mlp_fused_backward(
 		threadblock_layer<WIDTH, N_ITERS, __half, true>(ACTIVATION, act_shmem, weights + weights_stride * (n_hidden_matmuls - k - 1), out_intermediate + layer_stride * (k + 1) + elem_idx_base * WIDTH, forward + layer_stride * (n_hidden_matmuls - k - 1) + elem_idx_base * WIDTH);
 	}
 
-	// Compute loss gradients w.r.t. input if desired.
-	// THIS CODE ASSUMES THAT THE INPUT WIDTH IS THE SAME AS THE NETWORK WIDTH
-	// AND THAT THE INPUT LAYOUT IS THE SAME AS THE HIDDEN LAYOUT.
-	// DON'T PASS A NON-NULL dL_dinput IF THIS REQUIREMENT IS NOT MET.
+	// Compute loss gradients w.r.t. input directly from act_shmem (no extra gmem read of backward_tmp).
 	if (dL_dinput != nullptr) {
-		threadblock_layer<WIDTH, N_ITERS, __half, true>(Activation::None, act_shmem, weights_first_layer, dL_dinput + elem_idx_base * WIDTH);
+		if (!dL_dinput_rm && dL_dinput_width == WIDTH && dL_dinput_stride == WIDTH) {
+			threadblock_layer<WIDTH, N_ITERS, __half, true>(Activation::None, act_shmem, weights_first_layer, dL_dinput + elem_idx_base * WIDTH);
+		} else {
+			threadblock_input_layer_backward<WIDTH, N_ITERS>(act_shmem, weights_first_layer, dL_dinput, elem_idx_base, dL_dinput_width, dL_dinput_stride, dL_dinput_rm);
+		}
 	}
 }
 
@@ -302,14 +396,679 @@ std::enable_if_t<std::is_same<__half, T>::value> mlp_fused_backward(
 	int shmem_size = sizeof(__half) * ((16 * N_ITERS) * (WIDTH + SKEW)); // WIDTH rows of input and 16 * threads.z rows of weights
 	const dim3 blocks = { n_blocks, 1u, 1u };
 
+	const uint32_t dL_dinput_width = dL_dinput ? dL_dinput->m() : 0u;
+	const uint32_t dL_dinput_stride = dL_dinput ? dL_dinput->stride() : 0u;
+	const bool dL_dinput_rm = dL_dinput && dL_dinput->layout() == RM;
+
 	// The kernels operate with transposed layouts compared with the MLP code
 	if (dL_doutput.layout() == RM) {
 		check_shmem_error(cudaFuncSetAttribute(kernel_mlp_fused_backward<WIDTH, N_ITERS, ACTIVATION, nvcuda::wmma::col_major>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
-		kernel_mlp_fused_backward<WIDTH, N_ITERS, ACTIVATION, nvcuda::wmma::col_major><<<blocks, threads, shmem_size, stream>>>(dL_doutput.data(), weights.data(), temporaries.data(), forward.data(), dL_dinput ? dL_dinput->data() : nullptr, weights_first_layer.data(), dL_doutput.stride(), batch_size, out_width, n_hidden_matmuls);
+		kernel_mlp_fused_backward<WIDTH, N_ITERS, ACTIVATION, nvcuda::wmma::col_major><<<blocks, threads, shmem_size, stream>>>(dL_doutput.data(), weights.data(), temporaries.data(), forward.data(), dL_dinput ? dL_dinput->data() : nullptr, weights_first_layer.data(), dL_doutput.stride(), batch_size, out_width, n_hidden_matmuls, dL_dinput_width, dL_dinput_stride, dL_dinput_rm);
 	} else {
 		check_shmem_error(cudaFuncSetAttribute(kernel_mlp_fused_backward<WIDTH, N_ITERS, ACTIVATION, nvcuda::wmma::row_major>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
-		kernel_mlp_fused_backward<WIDTH, N_ITERS, ACTIVATION, nvcuda::wmma::row_major><<<blocks, threads, shmem_size, stream>>>(dL_doutput.data(), weights.data(), temporaries.data(), forward.data(), dL_dinput ? dL_dinput->data() : nullptr, weights_first_layer.data(), dL_doutput.stride(), batch_size, out_width, n_hidden_matmuls);
+		kernel_mlp_fused_backward<WIDTH, N_ITERS, ACTIVATION, nvcuda::wmma::row_major><<<blocks, threads, shmem_size, stream>>>(dL_doutput.data(), weights.data(), temporaries.data(), forward.data(), dL_dinput ? dL_dinput->data() : nullptr, weights_first_layer.data(), dL_doutput.stride(), batch_size, out_width, n_hidden_matmuls, dL_dinput_width, dL_dinput_stride, dL_dinput_rm);
 	}
+}
+
+// Memory-bandwidth-bound WMMA weight-gradient kernel: D (M x N, RM) = A (M x K) * B (N x K)^T + beta * D.
+// Accumulates in FP32 across split-K threadblocks with atomic epilogue, avoiding CUTLASS's slow ReduceSplitK.
+template <int M, int N, bool A_RM, bool B_RM>
+__global__ void wgrad_wmma_kernel(
+	const __half* __restrict__ A,
+	const __half* __restrict__ B,
+	float* __restrict__ accum_fp32,
+	const uint32_t K,
+	const uint32_t stride_A,
+	const uint32_t stride_B
+) {
+	using namespace nvcuda;
+	constexpr int M_TILES = M / 16;
+	constexpr int N_TILES = N / 16;
+	constexpr int K_STEP = 64;
+	constexpr int SKEW = 8;
+	constexpr int A_LD = A_RM ? (K_STEP + SKEW) : (M + SKEW);
+	constexpr int B_LD = B_RM ? (K_STEP + SKEW) : (N + SKEW);
+	constexpr int A_SMEM_ELEMS = A_RM ? (M * A_LD) : (K_STEP * A_LD);
+	constexpr int B_SMEM_ELEMS = B_RM ? (N * B_LD) : (K_STEP * B_LD);
+	constexpr int TOTAL_TILES = M_TILES * N_TILES;
+	constexpr int WARPS_PER_TILE_GROUP = (TOTAL_TILES <= 4) ? 4 : 8;
+	constexpr int K_SPLITS = 8 / WARPS_PER_TILE_GROUP;
+	constexpr int TILES_PER_WARP = (TOTAL_TILES + WARPS_PER_TILE_GROUP - 1) / WARPS_PER_TILE_GROUP;
+
+	__shared__ union {
+		__half ab[A_SMEM_ELEMS + B_SMEM_ELEMS];
+		float out[K_SPLITS * M * N];
+	} smem;
+	__half* A_smem = smem.ab;
+	__half* B_smem = smem.ab + A_SMEM_ELEMS;
+
+	const int tid = threadIdx.x;
+	const int warp_id = tid >> 5;
+	const int k_group = warp_id / WARPS_PER_TILE_GROUP;
+	const int local_warp = warp_id % WARPS_PER_TILE_GROUP;
+
+	wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[TILES_PER_WARP];
+	TCNN_PRAGMA_UNROLL
+	for (int t = 0; t < TILES_PER_WARP; ++t) {
+		wmma::fill_fragment(acc[t], 0.0f);
+	}
+
+	using A_FRAG_LAYOUT = typename std::conditional<A_RM, wmma::row_major, wmma::col_major>::type;
+	using B_FRAG_LAYOUT = typename std::conditional<B_RM, wmma::col_major, wmma::row_major>::type;
+
+	const uint32_t k_chunks_total = K / K_STEP;
+	const uint32_t chunks_per_block = (k_chunks_total + gridDim.x - 1) / gridDim.x;
+	const uint32_t c_start = blockIdx.x * chunks_per_block;
+	const uint32_t c_end = min(c_start + chunks_per_block, k_chunks_total);
+
+	for (uint32_t c = c_start; c < c_end; ++c) {
+		const uint32_t k0 = c * K_STEP;
+		if (!A_RM) {
+			constexpr int N_INT4 = (K_STEP * M) / 8;
+			constexpr int ROW_INT4 = M / 8;
+			TCNN_PRAGMA_UNROLL
+			for (int idx = tid; idx < N_INT4; idx += 256) {
+				int r = idx / ROW_INT4;
+				int col = idx - r * ROW_INT4;
+				*(int4*)&A_smem[r * A_LD + col * 8] = *(const int4*)&A[(size_t)(k0 + r) * stride_A + col * 8];
+			}
+		} else {
+			constexpr int N_INT4 = (M * K_STEP) / 8;
+			constexpr int ROW_INT4 = K_STEP / 8;
+			TCNN_PRAGMA_UNROLL
+			for (int idx = tid; idx < N_INT4; idx += 256) {
+				int r = idx / ROW_INT4;
+				int col = idx - r * ROW_INT4;
+				*(int4*)&A_smem[r * A_LD + col * 8] = *(const int4*)&A[(size_t)r * stride_A + k0 + col * 8];
+			}
+		}
+		if (!B_RM) {
+			constexpr int N_INT4 = (K_STEP * N) / 8;
+			constexpr int ROW_INT4 = N / 8;
+			TCNN_PRAGMA_UNROLL
+			for (int idx = tid; idx < N_INT4; idx += 256) {
+				int r = idx / ROW_INT4;
+				int col = idx - r * ROW_INT4;
+				*(int4*)&B_smem[r * B_LD + col * 8] = *(const int4*)&B[(size_t)(k0 + r) * stride_B + col * 8];
+			}
+		} else {
+			constexpr int N_INT4 = (N * K_STEP) / 8;
+			constexpr int ROW_INT4 = K_STEP / 8;
+			TCNN_PRAGMA_UNROLL
+			for (int idx = tid; idx < N_INT4; idx += 256) {
+				int r = idx / ROW_INT4;
+				int col = idx - r * ROW_INT4;
+				*(int4*)&B_smem[r * B_LD + col * 8] = *(const int4*)&B[(size_t)r * stride_B + k0 + col * 8];
+			}
+		}
+		__syncthreads();
+
+		constexpr int K_ITERS = (K_STEP / 16) / K_SPLITS;
+		const int k_sub_base = k_group * K_ITERS * 16;
+
+		TCNN_PRAGMA_UNROLL
+		for (int ki = 0; ki < K_ITERS; ++ki) {
+			const int ks = k_sub_base + ki * 16;
+			TCNN_PRAGMA_UNROLL
+			for (int t = 0; t < TILES_PER_WARP; ++t) {
+				const int tile_idx = local_warp + t * WARPS_PER_TILE_GROUP;
+				if (tile_idx < TOTAL_TILES) {
+					const int mt = tile_idx / N_TILES;
+					const int nt = tile_idx % N_TILES;
+					wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, A_FRAG_LAYOUT> a_frag;
+					wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, B_FRAG_LAYOUT> b_frag;
+					const __half* a_ptr = A_RM ? (A_smem + (mt * 16) * A_LD + ks) : (A_smem + ks * A_LD + mt * 16);
+					const __half* b_ptr = B_RM ? (B_smem + (nt * 16) * B_LD + ks) : (B_smem + ks * B_LD + nt * 16);
+					wmma::load_matrix_sync(a_frag, a_ptr, A_LD);
+					wmma::load_matrix_sync(b_frag, b_ptr, B_LD);
+					wmma::mma_sync(acc[t], a_frag, b_frag, acc[t]);
+				}
+			}
+		}
+		__syncthreads();
+	}
+
+	float* group_smem = smem.out + k_group * (M * N);
+	TCNN_PRAGMA_UNROLL
+	for (int t = 0; t < TILES_PER_WARP; ++t) {
+		const int tile_idx = local_warp + t * WARPS_PER_TILE_GROUP;
+		if (tile_idx < TOTAL_TILES) {
+			const int mt = tile_idx / N_TILES;
+			const int nt = tile_idx % N_TILES;
+			wmma::store_matrix_sync(group_smem + (mt * 16) * N + nt * 16, acc[t], N, wmma::mem_row_major);
+		}
+	}
+	__syncthreads();
+	for (int idx = tid; idx < M * N; idx += 256) {
+		float sum = smem.out[idx];
+		if (K_SPLITS == 2) sum += smem.out[M * N + idx];
+		atomicAdd(&accum_fp32[idx], sum);
+	}
+}
+
+__global__ void finalize_wgrad_half(const uint32_t n, const float* __restrict__ accum, __half* __restrict__ D, const float beta) {
+	const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) return;
+	D[i] = __float2half(beta == 0.0f ? accum[i] : (accum[i] + beta * __half2float(D[i])));
+}
+
+template <typename T>
+bool try_wgrad_wmma(
+	cudaStream_t stream,
+	const GPUMatrixDynamic<T>& A,
+	const GPUMatrixDynamic<T>& B,
+	GPUMatrix<T, RM>& D,
+	float* accum_fp32,
+	float beta
+) {
+	return false;
+}
+
+template <>
+bool try_wgrad_wmma<__half>(
+	cudaStream_t stream,
+	const GPUMatrixDynamic<__half>& A,
+	const GPUMatrixDynamic<__half>& B,
+	GPUMatrix<__half, RM>& D,
+	float* accum_fp32,
+	float beta
+) {
+	const uint32_t M = A.m();
+	const uint32_t K = A.n();
+	const uint32_t N = B.m();
+	if (B.n() != K || D.m() != M || D.n() != N || D.stride() != N || (K % 64u) != 0u || K == 0u) {
+		return false;
+	}
+	if ((A.stride() % 8u) != 0u || (B.stride() % 8u) != 0u || (((uintptr_t)A.data() & 15u) != 0u) || (((uintptr_t)B.data() & 15u) != 0u)) {
+		return false;
+	}
+	const bool a_rm = A.layout() == RM;
+	const bool b_rm = B.layout() == RM;
+	const uint32_t n_blocks = std::min(256u, K / 64u);
+
+	auto launch = [&](auto m_tag, auto n_tag, auto a_tag, auto b_tag) {
+		constexpr int MM = decltype(m_tag)::value;
+		constexpr int NN = decltype(n_tag)::value;
+		constexpr bool ARM = decltype(a_tag)::value;
+		constexpr bool BRM = decltype(b_tag)::value;
+		CUDA_CHECK_THROW(cudaMemsetAsync(accum_fp32, 0, (size_t)MM * NN * sizeof(float), stream));
+		wgrad_wmma_kernel<MM, NN, ARM, BRM><<<n_blocks, 256, 0, stream>>>(A.data(), B.data(), accum_fp32, K, A.stride(), B.stride());
+		finalize_wgrad_half<<<div_round_up((uint32_t)(MM * NN), 256u), 256, 0, stream>>>((uint32_t)(MM * NN), accum_fp32, D.data(), beta);
+		return true;
+	};
+
+	if (M == 64 && N == 64 && !a_rm && !b_rm) return launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::false_type{}, std::false_type{});
+	if (M == 64 && N == 32 && !a_rm &&  b_rm) return launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{}, std::false_type{}, std::true_type{});
+	if (M == 64 && N == 32 && !a_rm && !b_rm) return launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{}, std::false_type{}, std::false_type{});
+	if (M == 64 && N == 48 && !a_rm &&  b_rm) return launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 48>{}, std::false_type{}, std::true_type{});
+	if (M == 64 && N == 48 && !a_rm && !b_rm) return launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 48>{}, std::false_type{}, std::false_type{});
+	if (M == 64 && N == 64 && !a_rm &&  b_rm) return launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::false_type{}, std::true_type{});
+	if (M == 16 && N == 64 && !a_rm && !b_rm) return launch(std::integral_constant<int, 16>{}, std::integral_constant<int, 64>{}, std::false_type{}, std::false_type{});
+	if (M == 16 && N == 64 &&  a_rm && !b_rm) return launch(std::integral_constant<int, 16>{}, std::integral_constant<int, 64>{}, std::true_type{}, std::false_type{});
+	return false;
+}
+
+// Single-pass fused backward + all 3 weight gradients + dL_dinput for 2-hidden-layer 64-wide MLPs.
+// Keeps intermediate backward activations in shared memory (zero backward_tmp DRAM traffic) and
+// accumulates weight gradients in FP32 WMMA registers across the block's grid-stride loop.
+template <Activation ACTIVATION, int IN_W, bool DOUT_RM, bool IN_RM, bool DIN_RM, bool COMPUTE_DIN, bool COMPUTE_WGRAD>
+__global__ void mlp64_2h_fused_bwd_wgrad(
+	const __half* __restrict__ dL_dout,
+	const __half* __restrict__ h0,
+	const __half* __restrict__ h1,
+	const __half* __restrict__ input,
+	const __half* __restrict__ W0,
+	const __half* __restrict__ W1,
+	const __half* __restrict__ Wout,
+	__half* __restrict__ dL_din,
+	float* __restrict__ dW0_acc,
+	float* __restrict__ dW1_acc,
+	float* __restrict__ dWout_acc,
+	const uint32_t K,
+	const uint32_t dout_stride,
+	const uint32_t in_stride,
+	const uint32_t din_stride
+) {
+	using namespace nvcuda;
+	constexpr int W = 64;
+	constexpr int ELEMS = 128;
+	constexpr int SKEW = 8;
+	constexpr int W_LD = W + SKEW;
+
+	extern __shared__ __half smem[];
+	__half* act_shmem = smem;
+	__half* aux_shmem = smem + ELEMS * W_LD;
+
+	const int tid = threadIdx.x;
+	const int warp_id = tid >> 5;
+	const int wg = warp_id >> 2;
+	const int wi = warp_id & 3;
+
+	wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> wout_frag;
+	wmma::load_matrix_sync(wout_frag, Wout + 16 * wi, W);
+
+	wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> w1_frag[4];
+	TCNN_PRAGMA_UNROLL
+	for (int i = 0; i < 4; ++i) {
+		wmma::load_matrix_sync(w1_frag[i], W1 + (16 * i) * W + 16 * wi, W);
+	}
+
+	constexpr int IN_TILES = IN_W / 16;
+	wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> w0_frag[4];
+	const bool active_din = COMPUTE_DIN && (wi < IN_TILES);
+	if (active_din) {
+		TCNN_PRAGMA_UNROLL
+		for (int i = 0; i < 4; ++i) {
+			wmma::load_matrix_sync(w0_frag[i], W0 + (16 * i) * IN_W + 16 * wi, IN_W);
+		}
+	}
+
+	wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_wout;
+	wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_w1[2];
+	constexpr int W0_TOTAL_TILES = 4 * IN_TILES;
+	constexpr int W0_TILES_PER_WARP = (W0_TOTAL_TILES + 7) / 8;
+	wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_w0[W0_TILES_PER_WARP];
+
+	if (COMPUTE_WGRAD) {
+		wmma::fill_fragment(acc_wout, 0.0f);
+		wmma::fill_fragment(acc_w1[0], 0.0f);
+		wmma::fill_fragment(acc_w1[1], 0.0f);
+		TCNN_PRAGMA_UNROLL
+		for (int t = 0; t < W0_TILES_PER_WARP; ++t) {
+			wmma::fill_fragment(acc_w0[t], 0.0f);
+		}
+	}
+
+	const uint32_t total_chunks = K / ELEMS;
+	const uint32_t chunks_per_block = (total_chunks + gridDim.x - 1) / gridDim.x;
+	const uint32_t c_start = blockIdx.x * chunks_per_block;
+	const uint32_t c_end = min(c_start + chunks_per_block, total_chunks);
+
+	for (uint32_t c = c_start; c < c_end; ++c) {
+		const uint32_t elem_base = c * ELEMS;
+
+		TCNN_PRAGMA_UNROLL
+		for (int idx = tid; idx < ELEMS * (W / 8); idx += 256) {
+			int r = idx >> 3;
+			int col8 = idx & 7;
+			*(int4*)&aux_shmem[r * W_LD + col8 * 8] = *(const int4*)&h1[(size_t)(elem_base + r) * W + col8 * 8];
+		}
+		constexpr int DOUT_LD = 16 + SKEW;
+		if (!DOUT_RM) {
+			int r = tid >> 1;
+			int col8 = tid & 1;
+			*(int4*)&act_shmem[r * DOUT_LD + col8 * 8] = *(const int4*)&dL_dout[(size_t)(elem_base + r) * dout_stride + col8 * 8];
+		} else {
+			constexpr int DOUT_RM_LD = ELEMS + SKEW;
+			int r = tid >> 4;
+			int col8 = tid & 15;
+			*(int4*)&act_shmem[r * DOUT_RM_LD + col8 * 8] = *(const int4*)&dL_dout[(size_t)r * dout_stride + elem_base + col8 * 8];
+		}
+		__syncthreads();
+
+		if (COMPUTE_WGRAD) {
+			const int k_base = wg * 64;
+			using DOUT_A_LAYOUT = typename std::conditional<DOUT_RM, wmma::row_major, wmma::col_major>::type;
+			constexpr int DOUT_A_LD = DOUT_RM ? (ELEMS + SKEW) : DOUT_LD;
+			TCNN_PRAGMA_UNROLL
+			for (int ki = 0; ki < 4; ++ki) {
+				const int ks = k_base + ki * 16;
+				wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, DOUT_A_LAYOUT> a_frag;
+				wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_frag;
+				const __half* a_ptr = DOUT_RM ? (act_shmem + ks) : (act_shmem + ks * DOUT_LD);
+				wmma::load_matrix_sync(a_frag, a_ptr, DOUT_A_LD);
+				wmma::load_matrix_sync(b_frag, aux_shmem + ks * W_LD + 16 * wi, W_LD);
+				wmma::mma_sync(acc_wout, a_frag, b_frag, acc_wout);
+			}
+		}
+
+		wmma::fragment<wmma::accumulator, 16, 16, 16, __half> bwd0_frag[4];
+		{
+			using DOUT_BWD_LAYOUT = typename std::conditional<DOUT_RM, wmma::col_major, wmma::row_major>::type;
+			constexpr int DOUT_BWD_LD = DOUT_RM ? (ELEMS + SKEW) : DOUT_LD;
+			TCNN_PRAGMA_UNROLL
+			for (int l = 0; l < 4; ++l) {
+				const int row0 = (wg * 4 + l) * 16;
+				wmma::fill_fragment(bwd0_frag[l], (__half)0.0f);
+				wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, DOUT_BWD_LAYOUT> a_frag;
+				const __half* a_ptr = DOUT_RM ? (act_shmem + row0) : (act_shmem + row0 * DOUT_LD);
+				wmma::load_matrix_sync(a_frag, a_ptr, DOUT_BWD_LD);
+				wmma::mma_sync(bwd0_frag[l], a_frag, wout_frag, bwd0_frag[l]);
+
+				wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fwd_frag;
+				wmma::load_matrix_sync(fwd_frag, aux_shmem + row0 * W_LD + 16 * wi, W_LD);
+				warp_activation_backward<__half>(ACTIVATION, bwd0_frag[l], fwd_frag, bwd0_frag[l]);
+			}
+		}
+		__syncthreads();
+
+		TCNN_PRAGMA_UNROLL
+		for (int l = 0; l < 4; ++l) {
+			const int row0 = (wg * 4 + l) * 16;
+			wmma::store_matrix_sync(act_shmem + row0 * W_LD + 16 * wi, bwd0_frag[l], W_LD, wmma::mem_row_major);
+		}
+		TCNN_PRAGMA_UNROLL
+		for (int idx = tid; idx < ELEMS * (W / 8); idx += 256) {
+			int r = idx >> 3;
+			int col8 = idx & 7;
+			*(int4*)&aux_shmem[r * W_LD + col8 * 8] = *(const int4*)&h0[(size_t)(elem_base + r) * W + col8 * 8];
+		}
+		__syncthreads();
+
+		if (COMPUTE_WGRAD) {
+			TCNN_PRAGMA_UNROLL
+			for (int ki = 0; ki < 8; ++ki) {
+				const int ks = ki * 16;
+				TCNN_PRAGMA_UNROLL
+				for (int t = 0; t < 2; ++t) {
+					const int tile_idx = warp_id + t * 8;
+					const int mt = tile_idx >> 2;
+					const int nt = tile_idx & 3;
+					wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> a_frag;
+					wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_frag;
+					wmma::load_matrix_sync(a_frag, act_shmem + ks * W_LD + 16 * mt, W_LD);
+					wmma::load_matrix_sync(b_frag, aux_shmem + ks * W_LD + 16 * nt, W_LD);
+					wmma::mma_sync(acc_w1[t], a_frag, b_frag, acc_w1[t]);
+				}
+			}
+		}
+
+		wmma::fragment<wmma::accumulator, 16, 16, 16, __half> bwd1_frag[4];
+		{
+			wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
+			TCNN_PRAGMA_UNROLL
+			for (int l = 0; l < 4; ++l) {
+				const int row0 = (wg * 4 + l) * 16;
+				wmma::fill_fragment(bwd1_frag[l], (__half)0.0f);
+				TCNN_PRAGMA_UNROLL
+				for (int i = 0; i < 4; ++i) {
+					wmma::load_matrix_sync(a_frag, act_shmem + row0 * W_LD + 16 * i, W_LD);
+					wmma::mma_sync(bwd1_frag[l], a_frag, w1_frag[i], bwd1_frag[l]);
+				}
+				wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fwd_frag;
+				wmma::load_matrix_sync(fwd_frag, aux_shmem + row0 * W_LD + 16 * wi, W_LD);
+				warp_activation_backward<__half>(ACTIVATION, bwd1_frag[l], fwd_frag, bwd1_frag[l]);
+			}
+		}
+		__syncthreads();
+
+		TCNN_PRAGMA_UNROLL
+		for (int l = 0; l < 4; ++l) {
+			const int row0 = (wg * 4 + l) * 16;
+			wmma::store_matrix_sync(act_shmem + row0 * W_LD + 16 * wi, bwd1_frag[l], W_LD, wmma::mem_row_major);
+		}
+		constexpr int IN_LD = IN_RM ? (ELEMS + SKEW) : (IN_W + SKEW);
+		if (COMPUTE_WGRAD) {
+			if (IN_RM) {
+				constexpr int N_INT4 = IN_W * (ELEMS / 8);
+				TCNN_PRAGMA_UNROLL
+				for (int idx = tid; idx < N_INT4; idx += 256) {
+					int r = idx >> 4;
+					int col8 = idx & 15;
+					*(int4*)&aux_shmem[r * IN_LD + col8 * 8] = *(const int4*)&input[(size_t)r * in_stride + elem_base + col8 * 8];
+				}
+			} else {
+				constexpr int ROW_INT4 = IN_W / 8;
+				constexpr int N_INT4 = ELEMS * ROW_INT4;
+				TCNN_PRAGMA_UNROLL
+				for (int idx = tid; idx < N_INT4; idx += 256) {
+					int r = idx / ROW_INT4;
+					int col8 = idx - r * ROW_INT4;
+					*(int4*)&aux_shmem[r * IN_LD + col8 * 8] = *(const int4*)&input[(size_t)(elem_base + r) * in_stride + col8 * 8];
+				}
+			}
+		}
+		__syncthreads();
+
+		if (COMPUTE_WGRAD) {
+			using B_IN_LAYOUT = typename std::conditional<IN_RM, wmma::col_major, wmma::row_major>::type;
+			TCNN_PRAGMA_UNROLL
+			for (int ki = 0; ki < 8; ++ki) {
+				const int ks = ki * 16;
+				TCNN_PRAGMA_UNROLL
+				for (int t = 0; t < W0_TILES_PER_WARP; ++t) {
+					const int tile_idx = warp_id + t * 8;
+					if (tile_idx < W0_TOTAL_TILES) {
+						const int mt = tile_idx / IN_TILES;
+						const int nt = tile_idx % IN_TILES;
+						wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> a_frag;
+						wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, B_IN_LAYOUT> b_frag;
+						wmma::load_matrix_sync(a_frag, act_shmem + ks * W_LD + 16 * mt, W_LD);
+						const __half* b_ptr = IN_RM ? (aux_shmem + (nt * 16) * IN_LD + ks) : (aux_shmem + ks * IN_LD + nt * 16);
+						wmma::load_matrix_sync(b_frag, b_ptr, IN_LD);
+						wmma::mma_sync(acc_w0[t], a_frag, b_frag, acc_w0[t]);
+					}
+				}
+			}
+		}
+
+		if (COMPUTE_DIN) {
+			wmma::fragment<wmma::accumulator, 16, 16, 16, __half> din_frag[4];
+			if (active_din) {
+				wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
+				TCNN_PRAGMA_UNROLL
+				for (int l = 0; l < 4; ++l) {
+					const int row0 = (wg * 4 + l) * 16;
+					wmma::fill_fragment(din_frag[l], (__half)0.0f);
+					TCNN_PRAGMA_UNROLL
+					for (int i = 0; i < 4; ++i) {
+						wmma::load_matrix_sync(a_frag, act_shmem + row0 * W_LD + 16 * i, W_LD);
+						wmma::mma_sync(din_frag[l], a_frag, w0_frag[i], din_frag[l]);
+					}
+				}
+			}
+			__syncthreads();
+			if (DIN_RM) {
+				constexpr int RM_LD = ELEMS + SKEW;
+				if (active_din) {
+					TCNN_PRAGMA_UNROLL
+					for (int l = 0; l < 4; ++l) {
+						const int row0 = (wg * 4 + l) * 16;
+						wmma::store_matrix_sync(aux_shmem + (16 * wi) * RM_LD + row0, din_frag[l], RM_LD, wmma::mem_col_major);
+					}
+				}
+				__syncthreads();
+				constexpr int N_INT4 = IN_W * (ELEMS / 8);
+				TCNN_PRAGMA_UNROLL
+				for (int idx = tid; idx < N_INT4; idx += 256) {
+					int r = idx >> 4;
+					int col8 = idx & 15;
+					*(int4*)&dL_din[(size_t)r * din_stride + elem_base + col8 * 8] = *(const int4*)&aux_shmem[r * RM_LD + col8 * 8];
+				}
+			} else {
+				constexpr int CM_LD = IN_W + SKEW;
+				if (active_din) {
+					TCNN_PRAGMA_UNROLL
+					for (int l = 0; l < 4; ++l) {
+						const int row0 = (wg * 4 + l) * 16;
+						wmma::store_matrix_sync(aux_shmem + row0 * CM_LD + 16 * wi, din_frag[l], CM_LD, wmma::mem_row_major);
+					}
+				}
+				__syncthreads();
+				constexpr int ROW_INT4 = IN_W / 8;
+				constexpr int N_INT4 = ELEMS * ROW_INT4;
+				TCNN_PRAGMA_UNROLL
+				for (int idx = tid; idx < N_INT4; idx += 256) {
+					int r = idx / ROW_INT4;
+					int col8 = idx - r * ROW_INT4;
+					*(int4*)&dL_din[(size_t)(elem_base + r) * din_stride + col8 * 8] = *(const int4*)&aux_shmem[r * CM_LD + col8 * 8];
+				}
+			}
+		}
+		__syncthreads();
+	}
+
+	if (COMPUTE_WGRAD) {
+		float* f_smem = (float*)smem;
+		wmma::store_matrix_sync(f_smem + wg * (16 * W) + 16 * wi, acc_wout, W, wmma::mem_row_major);
+		__syncthreads();
+		for (int idx = tid; idx < 16 * W; idx += 256) {
+			atomicAdd(&dWout_acc[idx], f_smem[idx] + f_smem[16 * W + idx]);
+		}
+		__syncthreads();
+
+		TCNN_PRAGMA_UNROLL
+		for (int t = 0; t < 2; ++t) {
+			const int tile_idx = warp_id + t * 8;
+			const int mt = tile_idx >> 2;
+			const int nt = tile_idx & 3;
+			wmma::store_matrix_sync(f_smem + (mt * 16) * W + nt * 16, acc_w1[t], W, wmma::mem_row_major);
+		}
+		__syncthreads();
+		for (int idx = tid; idx < W * W; idx += 256) {
+			atomicAdd(&dW1_acc[idx], f_smem[idx]);
+		}
+		__syncthreads();
+
+		TCNN_PRAGMA_UNROLL
+		for (int t = 0; t < W0_TILES_PER_WARP; ++t) {
+			const int tile_idx = warp_id + t * 8;
+			if (tile_idx < W0_TOTAL_TILES) {
+				const int mt = tile_idx / IN_TILES;
+				const int nt = tile_idx % IN_TILES;
+				wmma::store_matrix_sync(f_smem + (mt * 16) * IN_W + nt * 16, acc_w0[t], IN_W, wmma::mem_row_major);
+			}
+		}
+		__syncthreads();
+		for (int idx = tid; idx < W * IN_W; idx += 256) {
+			atomicAdd(&dW0_acc[idx], f_smem[idx]);
+		}
+	}
+}
+
+__global__ void finalize_3wgrad_half(
+	const uint32_t n0, const uint32_t n1, const uint32_t n2,
+	const float* __restrict__ acc0, const float* __restrict__ acc1, const float* __restrict__ acc2,
+	__half* __restrict__ D0, __half* __restrict__ D1, __half* __restrict__ D2,
+	const float beta
+) {
+	const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i < n0) {
+		D0[i] = __float2half(beta == 0.0f ? acc0[i] : (acc0[i] + beta * __half2float(D0[i])));
+	} else if (i < n0 + n1) {
+		const uint32_t j = i - n0;
+		D1[j] = __float2half(beta == 0.0f ? acc1[j] : (acc1[j] + beta * __half2float(D1[j])));
+	} else if (i < n0 + n1 + n2) {
+		const uint32_t j = i - n0 - n1;
+		D2[j] = __float2half(beta == 0.0f ? acc2[j] : (acc2[j] + beta * __half2float(D2[j])));
+	}
+}
+
+template <typename T>
+bool try_mlp64_2h_fused_bwd_wgrad(
+	cudaStream_t stream,
+	Activation activation,
+	const GPUMatrixDynamic<T>& dL_doutput,
+	const GPUMatrix<T>& h0,
+	const GPUMatrix<T>& h1,
+	const GPUMatrixDynamic<T>& input,
+	const GPUMatrix<T, RM>& W0,
+	const GPUMatrix<T, RM>& W1,
+	const GPUMatrix<T, RM>& Wout,
+	GPUMatrixDynamic<T>* dL_dinput,
+	GPUMatrix<T, RM>& dW0,
+	GPUMatrix<T, RM>& dW1,
+	GPUMatrix<T, RM>& dWout,
+	GradientMode param_gradients_mode
+) {
+	return false;
+}
+
+template <>
+bool try_mlp64_2h_fused_bwd_wgrad<__half>(
+	cudaStream_t stream,
+	Activation activation,
+	const GPUMatrixDynamic<__half>& dL_doutput,
+	const GPUMatrix<__half>& h0,
+	const GPUMatrix<__half>& h1,
+	const GPUMatrixDynamic<__half>& input,
+	const GPUMatrix<__half, RM>& W0,
+	const GPUMatrix<__half, RM>& W1,
+	const GPUMatrix<__half, RM>& Wout,
+	GPUMatrixDynamic<__half>* dL_dinput,
+	GPUMatrix<__half, RM>& dW0,
+	GPUMatrix<__half, RM>& dW1,
+	GPUMatrix<__half, RM>& dWout,
+	GradientMode param_gradients_mode
+) {
+	const uint32_t K = dL_doutput.n();
+	const uint32_t in_w = input.m();
+	if (K == 0u || (K % 128u) != 0u || dL_doutput.m() != 16u) return false;
+	if (in_w != 32u && in_w != 48u && in_w != 64u) return false;
+	if ((dL_doutput.stride() % 8u) != 0u || (input.stride() % 8u) != 0u) return false;
+	if ((((uintptr_t)dL_doutput.data() & 15u) != 0u) || (((uintptr_t)input.data() & 15u) != 0u)) return false;
+	if (dL_dinput && (((dL_dinput->stride() % 8u) != 0u) || (((uintptr_t)dL_dinput->data() & 15u) != 0u))) return false;
+	if (activation != Activation::LeakyReLU && activation != Activation::ReLU && activation != Activation::None) return false;
+
+	const bool dout_rm = dL_doutput.layout() == RM;
+	const bool in_rm = input.layout() == RM;
+	const bool has_din = dL_dinput != nullptr;
+	const bool din_rm = has_din && dL_dinput->layout() == RM;
+	const bool do_wgrad = param_gradients_mode != GradientMode::Ignore;
+
+	if (!has_din && !do_wgrad) return true;
+
+	const uint32_t n0 = 64u * in_w;
+	const uint32_t n1 = 64u * 64u;
+	const uint32_t n2 = 16u * 64u;
+	GPUMemoryArena::Allocation acc_alloc;
+	float *acc0 = nullptr, *acc1 = nullptr, *acc2 = nullptr;
+	if (do_wgrad) {
+		acc_alloc = allocate_workspace(stream, (n0 + n1 + n2) * sizeof(float));
+		acc0 = (float*)acc_alloc.data();
+		acc1 = acc0 + n0;
+		acc2 = acc1 + n1;
+		CUDA_CHECK_THROW(cudaMemsetAsync(acc0, 0, (n0 + n1 + n2) * sizeof(float), stream));
+	}
+
+	const uint32_t n_blocks = std::min(256u, K / 128u);
+	constexpr int shmem = 2 * 128 * 72 * sizeof(__half);
+	const uint32_t din_stride = has_din ? dL_dinput->stride() : 0u;
+	__half* din_ptr = has_din ? dL_dinput->data() : nullptr;
+
+	auto dispatch_act = [&](auto in_w_tag, auto dout_rm_tag, auto in_rm_tag, auto din_rm_tag, auto din_tag, auto wgrad_tag) {
+		constexpr int IW = decltype(in_w_tag)::value;
+		constexpr bool DRM = decltype(dout_rm_tag)::value;
+		constexpr bool IRM = decltype(in_rm_tag)::value;
+		constexpr bool XRM = decltype(din_rm_tag)::value;
+		constexpr bool CD = decltype(din_tag)::value;
+		constexpr bool CW = decltype(wgrad_tag)::value;
+		auto run_k = [&](auto act_tag) {
+			constexpr Activation ACT = decltype(act_tag)::value;
+			auto* k = mlp64_2h_fused_bwd_wgrad<ACT, IW, DRM, IRM, XRM, CD, CW>;
+			check_shmem_error(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
+			k<<<n_blocks, 256, shmem, stream>>>(
+				dL_doutput.data(), h0.data(), h1.data(), input.data(),
+				W0.data(), W1.data(), Wout.data(),
+				din_ptr, acc0, acc1, acc2,
+				K, dL_doutput.stride(), input.stride(), din_stride
+			);
+		};
+		if (activation == Activation::LeakyReLU) run_k(std::integral_constant<Activation, Activation::LeakyReLU>{});
+		else if (activation == Activation::ReLU) run_k(std::integral_constant<Activation, Activation::ReLU>{});
+		else run_k(std::integral_constant<Activation, Activation::None>{});
+	};
+
+	bool dispatched = false;
+	if (do_wgrad) {
+		if (in_w == 32u &&  dout_rm &&  in_rm &&  has_din &&  din_rm) { dispatch_act(std::integral_constant<int, 32>{}, std::true_type{},  std::true_type{}, std::true_type{}, std::true_type{},  std::true_type{}); dispatched = true; }
+		else if (in_w == 32u && !dout_rm &&  in_rm &&  has_din &&  din_rm) { dispatch_act(std::integral_constant<int, 32>{}, std::false_type{}, std::true_type{}, std::true_type{}, std::true_type{},  std::true_type{}); dispatched = true; }
+		else if (in_w == 48u && !dout_rm &&  in_rm &&  has_din &&  din_rm) { dispatch_act(std::integral_constant<int, 48>{}, std::false_type{}, std::true_type{}, std::true_type{}, std::true_type{},  std::true_type{}); dispatched = true; }
+		else if (in_w == 48u && !dout_rm &&  in_rm && !has_din)            { dispatch_act(std::integral_constant<int, 48>{}, std::false_type{}, std::true_type{}, std::true_type{}, std::false_type{}, std::true_type{}); dispatched = true; }
+		else if (in_w == 32u && !dout_rm &&  in_rm && !has_din)            { dispatch_act(std::integral_constant<int, 32>{}, std::false_type{}, std::true_type{}, std::true_type{}, std::false_type{}, std::true_type{}); dispatched = true; }
+		else if (in_w == 32u &&  dout_rm &&  in_rm && !has_din)            { dispatch_act(std::integral_constant<int, 32>{}, std::true_type{},  std::true_type{}, std::true_type{}, std::false_type{}, std::true_type{}); dispatched = true; }
+		else if (in_w == 64u && !dout_rm &&  in_rm &&  has_din &&  din_rm) { dispatch_act(std::integral_constant<int, 64>{}, std::false_type{}, std::true_type{}, std::true_type{}, std::true_type{},  std::true_type{}); dispatched = true; }
+		else if (in_w == 64u && !dout_rm &&  in_rm && !has_din)            { dispatch_act(std::integral_constant<int, 64>{}, std::false_type{}, std::true_type{}, std::true_type{}, std::false_type{}, std::true_type{}); dispatched = true; }
+	}
+	if (!dispatched) return false;
+
+	if (do_wgrad) {
+		const float beta = param_gradients_mode == GradientMode::Accumulate ? 1.0f : 0.0f;
+		finalize_3wgrad_half<<<div_round_up(n0 + n1 + n2, 256u), 256, 0, stream>>>(
+			n0, n1, n2, acc0, acc1, acc2, dW0.data(), dW1.data(), dWout.data(), beta
+		);
+	}
+	return true;
 }
 
 template <uint32_t WIDTH, uint32_t N_ITERS, typename OUT_T, typename INPUT_LAYOUT>
@@ -747,6 +1506,30 @@ void FullyFusedMLP<T, WIDTH>::backward_impl(
 	// Make sure our temporary buffers have the correct size for the given batch size
 	uint32_t batch_size = dL_doutput.n();
 
+	const auto& forward = dynamic_cast<const ForwardContext&>(ctx);
+
+	// Fast single-pass path for 2-hidden-layer 64-wide MLPs: avoids allocating/writing backward_tmp.
+	if (WIDTH == 64 && m_n_hidden_matmuls == 1 && m_output_width <= 16 && m_output_activation == Activation::None) {
+		if (try_mlp64_2h_fused_bwd_wgrad<T>(
+			stream,
+			m_activation,
+			dL_doutput,
+			forward.hidden.at(0),
+			forward.hidden.at(1),
+			input,
+			input_weight_matrix(use_inference_params),
+			weight_matrix_at(use_inference_params, 0),
+			output_weight_matrix(use_inference_params),
+			dL_dinput,
+			input_gradient_matrix(),
+			gradient_matrix_at(0),
+			output_gradient_matrix(),
+			param_gradients_mode
+		)) {
+			return;
+		}
+	}
+
 	// Use GPUMatrixBase::allocate_shared_memory to ensure the matrices occupy contiguous memory.
 	// (Needed in the fully-fused kernels.)
 	std::vector<GPUMatrix<T>> backward_tmp(num_forward_activations());
@@ -771,8 +1554,6 @@ void FullyFusedMLP<T, WIDTH>::backward_impl(
 
 	std::vector<SyncedMultiStream> multi_streams;
 
-	const auto& forward = dynamic_cast<const ForwardContext&>(ctx);
-
 	uint32_t split_k_factor = batch_size / std::min(1u << 12u, batch_size);
 
 	const GPUMatrixDynamic<T>& tmp_dL_doutput = m_output_activation == Activation::None ? dL_doutput : backward_output_tmp;
@@ -780,10 +1561,19 @@ void FullyFusedMLP<T, WIDTH>::backward_impl(
 	uint32_t tmp_idx = m_n_hidden_matmuls;
 	uint32_t backward_tmp_idx = 0;
 
+	GPUMemoryArena::Allocation wgrad_accum_alloc;
+	float* wgrad_accum = nullptr;
+	if (param_gradients_mode != GradientMode::Ignore && std::is_same<T, __half>::value && WIDTH == 64) {
+		wgrad_accum_alloc = allocate_workspace(stream, 64 * 64 * sizeof(float));
+		wgrad_accum = (float*)wgrad_accum_alloc.data();
+	}
+
 	// Output layer
 	if (param_gradients_mode != GradientMode::Ignore) {
-		multi_streams.emplace_back(stream, 2);
-		fc_multiply_split_k<LastLayerK>(multi_streams.back().get(1), tmp_dL_doutput, forward.hidden.at(tmp_idx).transposed(), output_gradient_matrix(), split_k_factor, param_gradient_beta);
+		if (!wgrad_accum || !try_wgrad_wmma<T>(stream, tmp_dL_doutput, forward.hidden.at(tmp_idx), output_gradient_matrix(), wgrad_accum, param_gradient_beta)) {
+			multi_streams.emplace_back(stream, 2);
+			fc_multiply_split_k<LastLayerK>(multi_streams.back().get(1), tmp_dL_doutput, forward.hidden.at(tmp_idx).transposed(), output_gradient_matrix(), split_k_factor, param_gradient_beta);
+		}
 	}
 
 	// If the output width is larger than 16 dims, we use cutlass to backpropagate through the last layer
@@ -792,8 +1582,15 @@ void FullyFusedMLP<T, WIDTH>::backward_impl(
 		fc_multiply<FullLayer>(stream, output_weight_matrix(use_inference_params).transposed(), tmp_dL_doutput, forward.hidden.at(tmp_idx), backward_tmp.at(backward_tmp_idx), m_activation, true);
 	}
 
-	// Only let the fully fused kernel compute gradients w.r.t. the input, if the input layer has the same size & layout as the other layers
-	auto dL_dinput_fused = input.m() == forward.hidden.at(0).m() && input.layout() == CM ? dL_dinput : nullptr;
+	// Fuse dL_dinput into kernel_mlp_fused_backward whenever in_width <= WIDTH (multiple of 16) and aligned,
+	// supporting both RM and CM output layouts without re-reading backward_tmp from global memory.
+	constexpr uint32_t FUSED_N_ITERS = WIDTH >= 256 ? 2 : 8;
+	constexpr uint32_t FUSED_SKEW = WIDTH % 16 == 0 ? 8 : 0;
+	const bool can_fuse_dL_dinput = dL_dinput && std::is_same<T, __half>::value &&
+		dL_dinput->m() <= WIDTH && (dL_dinput->m() % 16u == 0u) &&
+		(dL_dinput->stride() % 8u == 0u) && (((uintptr_t)dL_dinput->data() & 15u) == 0u) &&
+		(dL_dinput->layout() == CM || (dL_dinput->m() * (16u * FUSED_N_ITERS + 8u) <= (16u * FUSED_N_ITERS) * (WIDTH + FUSED_SKEW)));
+	auto dL_dinput_fused = can_fuse_dL_dinput ? dL_dinput : nullptr;
 
 	// ASSUMPTION: weight matrices & forward_tmp matrices are contiguous in memory
 	switch (m_activation) {
@@ -816,8 +1613,10 @@ void FullyFusedMLP<T, WIDTH>::backward_impl(
 		uint32_t matrix_idx = m_n_hidden_matmuls - i - 1;
 
 		if (param_gradients_mode != GradientMode::Ignore) {
-			multi_streams.emplace_back(stream, 2);
-			fc_multiply_split_k<FullLayerK>(multi_streams.back().get(1), backward_tmp.at(backward_tmp_idx-1), forward.hidden.at(tmp_idx).transposed(), gradient_matrix_at(matrix_idx), split_k_factor, param_gradient_beta);
+			if (!wgrad_accum || !try_wgrad_wmma<T>(stream, backward_tmp.at(backward_tmp_idx-1), forward.hidden.at(tmp_idx), gradient_matrix_at(matrix_idx), wgrad_accum, param_gradient_beta)) {
+				multi_streams.emplace_back(stream, 2);
+				fc_multiply_split_k<FullLayerK>(multi_streams.back().get(1), backward_tmp.at(backward_tmp_idx-1), forward.hidden.at(tmp_idx).transposed(), gradient_matrix_at(matrix_idx), split_k_factor, param_gradient_beta);
+			}
 		}
 
 		tmp_idx -= 1;
@@ -825,8 +1624,10 @@ void FullyFusedMLP<T, WIDTH>::backward_impl(
 	}
 
 	if (param_gradients_mode != GradientMode::Ignore) {
-		multi_streams.emplace_back(stream, 2);
-		fc_multiply_split_k<FullLayerK>(multi_streams.back().get(1), backward_tmp.at(backward_tmp_idx-1), input.transposed(), input_gradient_matrix(), split_k_factor, param_gradient_beta);
+		if (!wgrad_accum || !try_wgrad_wmma<T>(stream, backward_tmp.at(backward_tmp_idx-1), input, input_gradient_matrix(), wgrad_accum, param_gradient_beta)) {
+			multi_streams.emplace_back(stream, 2);
+			fc_multiply_split_k<FullLayerK>(multi_streams.back().get(1), backward_tmp.at(backward_tmp_idx-1), input.transposed(), input_gradient_matrix(), split_k_factor, param_gradient_beta);
+		}
 	}
 
 	// If requested and if the fully fused kernel didn't already take care of it, compute sensitivity of loss w.r.t. inputs

@@ -70,6 +70,8 @@ __global__ void adam_step(
 	const bool skip_zero_grad_non_matrix_params,
 	const float beta1,
 	const float beta2,
+	const float log2_beta1,
+	const float log2_beta2,
 	const float epsilon,
 	const float lower_lr_bound,
 	const float upper_lr_bound,
@@ -136,7 +138,9 @@ __global__ void adam_step(
 
 	// Debiasing. Since some parameters might see fewer steps than others, they each need their own step counter.
 	const uint32_t current_step = ++param_steps[i];
-	learning_rate *= sqrtf(1 - powf(beta2, (float)current_step)) / (1 - powf(beta1, (float)current_step));
+	const float b1_pow = beta1 > 0.0f ? exp2f(log2_beta1 * (float)current_step) : 0.0f;
+	const float b2_pow = beta2 > 0.0f ? exp2f(log2_beta2 * (float)current_step) : 0.0f;
+	learning_rate *= sqrtf(1.0f - b2_pow) / (1.0f - b1_pow);
 
 	// Follow AdaBound paradigm
 	const float effective_learning_rate = fminf(fmaxf(learning_rate / (sqrtf(second_moment) + epsilon), lower_lr_bound), upper_lr_bound);
@@ -194,6 +198,8 @@ public:
 		}
 
 		uint32_t n_weights_to_optimize = n_weights();
+		const float log2_beta1 = m_beta1 > 0.0f ? std::log2(m_beta1) : 0.0f;
+		const float log2_beta2 = m_beta2 > 0.0f ? std::log2(m_beta2) : 0.0f;
 
 		linear_kernel(adam_step<T>, 0, stream,
 			n_weights_to_optimize,
@@ -211,6 +217,8 @@ public:
 			m_skip_zero_grad_non_matrix_params,
 			m_beta1,
 			m_beta2,
+			log2_beta1,
+			log2_beta2,
 			m_epsilon,
 			lower_lr_bound,
 			upper_lr_bound,

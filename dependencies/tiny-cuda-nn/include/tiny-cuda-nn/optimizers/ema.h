@@ -75,6 +75,29 @@ __global__ void ema_step_half_precision(
 	weights_ema[i] = (T)filtered_val;
 }
 
+__global__ void ema_step_half8_vec(
+	const uint32_t n_vec,
+	const float scale_old,
+	const float scale_new,
+	const __half* __restrict__ weights,
+	__half* __restrict__ weights_ema
+) {
+	const uint32_t i = threadIdx.x + blockIdx.x * blockDim.x;
+	if (i >= n_vec) return;
+
+	uint4 w_raw = ((const uint4*)weights)[i];
+	uint4 e_raw = ((const uint4*)weights_ema)[i];
+	const __half2* w2 = (const __half2*)&w_raw;
+	__half2* e2 = (__half2*)&e_raw;
+	TCNN_PRAGMA_UNROLL
+	for (int k = 0; k < 4; ++k) {
+		float2 wf = __half22float2(w2[k]);
+		float2 ef = __half22float2(e2[k]);
+		e2[k] = __floats2half2_rn(ef.x * scale_old + wf.x * scale_new, ef.y * scale_old + wf.y * scale_new);
+	}
+	((uint4*)weights_ema)[i] = e_raw;
+}
+
 template <typename T>
 class EmaOptimizer : public Optimizer<T> {
 public:
@@ -124,15 +147,32 @@ public:
 				m_tmp.data()
 			);
 		} else {
-			linear_kernel(ema_step_half_precision<T>, 0, stream,
-				n_weights(),
-				m_ema_decay,
-				ema_debias_old,
-				ema_debias_new,
-				weights,
-				m_weights_ema.data()
-			);
+			launch_ema_half(stream, n_weights(), m_ema_decay, ema_debias_old, ema_debias_new, weights, m_weights_ema.data());
 		}
+	}
+
+	template <typename U = T>
+	static std::enable_if_t<std::is_same<U, __half>::value> launch_ema_half(
+		cudaStream_t stream, uint32_t n, float ema_decay, float ema_debias_old, float ema_debias_new, const U* weights, U* weights_ema
+	) {
+		if ((n & 7u) == 0u && (((uintptr_t)weights & 15u) == 0u) && (((uintptr_t)weights_ema & 15u) == 0u)) {
+			linear_kernel(ema_step_half8_vec, 0, stream,
+				n / 8u,
+				ema_decay * ema_debias_old * ema_debias_new,
+				(1.0f - ema_decay) * ema_debias_new,
+				weights,
+				weights_ema
+			);
+			return;
+		}
+		linear_kernel(ema_step_half_precision<U>, 0, stream, n, ema_decay, ema_debias_old, ema_debias_new, weights, weights_ema);
+	}
+
+	template <typename U = T>
+	static std::enable_if_t<!std::is_same<U, __half>::value> launch_ema_half(
+		cudaStream_t stream, uint32_t n, float ema_decay, float ema_debias_old, float ema_debias_new, const U* weights, U* weights_ema
+	) {
+		linear_kernel(ema_step_half_precision<U>, 0, stream, n, ema_decay, ema_debias_old, ema_debias_new, weights, weights_ema);
 	}
 
 	float learning_rate() const override {
