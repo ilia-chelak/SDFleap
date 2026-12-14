@@ -58,13 +58,24 @@ If you want to evaluate on Tanks & Temples, also install the `tnteval` environme
 
 ## ⚡ Quick Start
 
-### 1. Turn photos into a COLMAP scan
+### 1. Turn photos or a video into a COLMAP scan
+
+Pass a folder of photos or a video file (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`):
 
 ```bash
+# From a folder of photos:
 python scripts/images_to_colmap.py --images path/to/photos --out data/my_scene_scan
+
+# Or straight from a video:
+python scripts/images_to_colmap.py --video path/to/capture.mp4 --out data/my_scene_scan
 ```
 
-Add `--matcher sequential` for video frames or ordered captures. Try to keep lighting, exposure, and white balance fixed across all photos. If brightness or color still shifts between views, enable per-image appearance embeddings by setting `"train": { "appearance_embeddings": true }` in your config.
+A few tips:
+
+- For a video, `images_to_colmap.py` picks 100 sharp frames evenly across your clip (you can change the count with `--num-frames`).
+- Want to look through the frames and remove bad ones before running COLMAP? Extract them first with `scripts/video_to_frames.py --video path/to/capture.mp4 --out data/my_scene_frames`, then pass `--images data/my_scene_frames`.
+- Add `--matcher sequential` if you have hundreds of ordered frames.
+- Try not to zoom while shooting, and keep lighting, exposure, and white balance steady across views. If brightness or color still shifts, turn on per-image appearance embeddings by setting `"train": { "appearance_embeddings": true }` in your config.
 
 ### 2. Reconstruct a mesh
 
@@ -126,7 +137,7 @@ SDFleap fits your scene into a `[-1, 1]^3` cube. Tighter bounds give your object
 
 **Option 2: Segment by text prompt**
 
-Run `images_to_colmap.py` on the original photos first so background features keep camera poses stable. Then create a masked RGBA scan and reconstruct it:
+Run `images_to_colmap.py` on the original photos or video first so background features keep camera poses stable. Then create a masked RGBA scan and reconstruct it:
 
 ```bash
 # Default backend (GroundingDINO + SAM 2.1):
