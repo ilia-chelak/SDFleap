@@ -66,6 +66,8 @@
 				"learning_rate": 3e-3,
 				"beta1": 0.9,
 				"beta2": 0.99,
+				"density_beta2": 0.999,
+				"density_grad_zclip": 3.0,
 				"epsilon": 1e-15,
 				"l2_reg": 1e-6
 			}

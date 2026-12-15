@@ -77,6 +77,9 @@ __global__ void adam_step(
 	const float upper_lr_bound,
 	const float l2_reg,
 	const float non_matrix_l2_reg,
+	const uint32_t n_density_params,
+	const float density_beta2,
+	const float density_grad_zclip,
 	float* __restrict__ weights_full_precision,
 	T* __restrict__ weights,
 	const T* __restrict__ gradients,
@@ -128,8 +131,9 @@ __global__ void adam_step(
 
 	const float gradient_sq = gradient * gradient;
 
-	float first_moment = first_moments[i] = beta1 * first_moments[i] + (1 - beta1) * gradient;
-	const float second_moment = second_moments[i] = beta2 * second_moments[i] + (1 - beta2) * gradient_sq;
+	const bool is_density = i < n_density_params;
+	const float param_beta2 = (is_density && density_beta2 > 0.0f) ? density_beta2 : beta2;
+	const float second_moment = second_moments[i] = param_beta2 * second_moments[i] + (1.0f - param_beta2) * gradient_sq;
 
 	if (i >= n_matrix_weights) {
 		// Potentially different learning rate for non-matrix params
@@ -139,8 +143,24 @@ __global__ void adam_step(
 	// Debiasing. Since some parameters might see fewer steps than others, they each need their own step counter.
 	const uint32_t current_step = ++param_steps[i];
 	const float b1_pow = beta1 > 0.0f ? exp2f(log2_beta1 * (float)current_step) : 0.0f;
-	const float b2_pow = beta2 > 0.0f ? exp2f(log2_beta2 * (float)current_step) : 0.0f;
-	learning_rate *= sqrtf(1.0f - b2_pow) / (1.0f - b1_pow);
+	float sqrt_one_minus_b2_pow;
+	if (is_density && density_beta2 > 0.0f && density_beta2 != beta2) {
+		sqrt_one_minus_b2_pow = sqrtf(fmaxf(0.0f, (float)(1.0 - pow((double)param_beta2, (double)current_step))));
+	} else {
+		const float b2_pow = param_beta2 > 0.0f ? exp2f(log2_beta2 * (float)current_step) : 0.0f;
+		sqrt_one_minus_b2_pow = sqrtf(1.0f - b2_pow);
+	}
+
+	float g_for_m = gradient;
+	if (is_density && density_grad_zclip > 0.0f) {
+		const float sigma = sqrtf(second_moment) / fmaxf(sqrt_one_minus_b2_pow, 1e-12f);
+		const float limit = density_grad_zclip * fmaxf(sigma, epsilon);
+		g_for_m = fmaxf(-limit, fminf(limit, gradient));
+	}
+
+	const float first_moment = first_moments[i] = beta1 * first_moments[i] + (1.0f - beta1) * g_for_m;
+
+	learning_rate *= sqrt_one_minus_b2_pow / (1.0f - b1_pow);
 
 	// Follow AdaBound paradigm
 	const float effective_learning_rate = fminf(fmaxf(learning_rate / (sqrtf(second_moment) + epsilon), lower_lr_bound), upper_lr_bound);
@@ -224,6 +244,9 @@ public:
 			upper_lr_bound,
 			m_l2_reg,
 			m_non_matrix_l2_reg,
+			m_density_n_params,
+			m_density_beta2,
+			m_density_grad_zclip,
 			weights_full_precision,
 			weights,
 			gradients,
@@ -314,6 +337,18 @@ public:
 			m_skip_zero_grad_non_matrix_params = params["skip_zero_grad_non_matrix_params"];
 		}
 
+		if (params.contains("density_beta2")) {
+			m_density_beta2 = params["density_beta2"];
+		}
+
+		if (params.contains("density_grad_zclip")) {
+			m_density_grad_zclip = params["density_grad_zclip"];
+		}
+
+		if (params.contains("density_n_params")) {
+			m_density_n_params = params["density_n_params"];
+		}
+
 		// Empty array restores unrestricted training; an absent key changes nothing.
 		if (params.contains("trainable_ranges")) {
 			m_trainable_ranges.n = 0;
@@ -352,6 +387,9 @@ public:
 			{"optimize_matrix_params", m_optimize_matrix_params},
 			{"optimize_non_matrix_params", m_optimize_non_matrix_params},
 			{"skip_zero_grad_non_matrix_params", m_skip_zero_grad_non_matrix_params},
+			{"density_beta2", m_density_beta2},
+			{"density_grad_zclip", m_density_grad_zclip},
+			{"density_n_params", m_density_n_params},
 		};
 	}
 
@@ -407,6 +445,10 @@ private:
 	bool m_optimize_matrix_params = true;
 	bool m_optimize_non_matrix_params = true;
 	bool m_skip_zero_grad_non_matrix_params = true;
+
+	float m_density_beta2 = -1.0f;
+	float m_density_grad_zclip = 0.0f;
+	uint32_t m_density_n_params = 0;
 
 	TrainableParamRanges m_trainable_ranges;
 };
