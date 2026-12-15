@@ -3472,7 +3472,7 @@ void Testbed::update_density_grid_nerf(
 			GPUMatrix<float> density_grid_position_matrix(
 				(float*)density_grid_positions, sizeof(NerfPosition) / sizeof(float), count
 			);
-			m_nerf_network->density(stream, density_grid_position_matrix, density_matrix, false, false);
+			m_nerf_network->density(stream, density_grid_position_matrix, density_matrix, true, false);
 
 			linear_kernel(
 				splat_grid_samples_nerf_max_nearest_neighbor,

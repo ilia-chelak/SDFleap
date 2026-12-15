@@ -4047,6 +4047,14 @@ void Testbed::apply_neus_config() {
 	t.variance_opt.variable() = t.variance_init;
 }
 
+static json& leaf_optimizer_config(json& optimizer_config) {
+	json* leaf = &optimizer_config;
+	while (leaf->is_object() && leaf->contains("nested") && (*leaf)["nested"].is_object()) {
+		leaf = &(*leaf)["nested"];
+	}
+	return *leaf;
+}
+
 void Testbed::reset_network(bool clear_density_grid) {
 	apply_neus_config();
 
@@ -4087,6 +4095,8 @@ void Testbed::reset_network(bool clear_density_grid) {
 	json& loss_config = config["loss"];
 	json& optimizer_config = config["optimizer"];
 	json& network_config = config["network"];
+	// Keep density_n_params=0 on the fallback config so background/distortion/envmap never inherit it.
+	leaf_optimizer_config(optimizer_config)["density_n_params"] = 0u;
 
 	// If the network config is incomplete, avoid doing further work.
 	/*
@@ -4327,6 +4337,12 @@ void Testbed::reset_network(bool clear_density_grid) {
 
 	tlog::info() << "  total_encoding_params=" << n_encoding_params << " total_network_params=" << n_network_params;
 
+	const uint32_t density_n_params = (m_testbed_mode == ETestbedMode::Nerf && m_nerf_network) ?
+		(uint32_t)m_nerf_network->density_network()->n_params() :
+		0u;
+	leaf_optimizer_config(m_network_config["optimizer"])["density_n_params"] = density_n_params;
+	m_optimizer->update_hyperparams(m_network_config["optimizer"]);
+
 	m_trainer = std::make_shared<Trainer<float, network_precision_t, network_precision_t>>(m_network, m_optimizer, m_loss, m_seed);
 
 	auto rtc_cache_dir = root_dir() / "rtc" / "cache";
@@ -4553,12 +4569,9 @@ void Testbed::train(uint32_t batch_size) {
 
 	// Only push optimizer train flags when they or the optimizer instance changed.
 	if (m_optimizer_flags_synced_for != m_optimizer.get() || m_train_network_synced != m_train_network || m_train_encoding_synced != m_train_encoding) {
-		json* leaf_optimizer_config = &m_network_config["optimizer"];
-		while (leaf_optimizer_config->contains("nested")) {
-			leaf_optimizer_config = &(*leaf_optimizer_config)["nested"];
-		}
-		(*leaf_optimizer_config)["optimize_matrix_params"] = m_train_network;
-		(*leaf_optimizer_config)["optimize_non_matrix_params"] = m_train_encoding;
+		json& leaf = leaf_optimizer_config(m_network_config["optimizer"]);
+		leaf["optimize_matrix_params"] = m_train_network;
+		leaf["optimize_non_matrix_params"] = m_train_encoding;
 		m_optimizer->update_hyperparams(m_network_config["optimizer"]);
 		m_optimizer_flags_synced_for = m_optimizer.get();
 		m_train_network_synced = m_train_network;
