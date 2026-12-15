@@ -127,6 +127,8 @@ Any config can inherit from a base file via `"parent"`, which is resolved relati
 }
 ```
 
+By default, SDFleap extracts `mesh.ply` at  2048^3  resolution. Set  “train”: { “mesh_res”: ... }  higher (for example,  4096 ) for a more detailed mesh, or lower (for example,  1024 ) for a lighter one.
+
 ## 🎯 Focus on One Object
 
 SDFleap fits your scene into a `[-1, 1]^3` cube. Tighter bounds give your object more grid resolution and produce sharper geometry.
